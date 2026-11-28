@@ -1,0 +1,4 @@
+<overlay xmlns:android="http://schemas.android.com/apk/res/android">
+    <item target="bool/config_wifi_connected_mac_randomization_supported"
+        value="@bool/quark_wifi_connected_mac_randomization_supported" />
+</overlay>

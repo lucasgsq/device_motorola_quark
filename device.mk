@@ -361,6 +361,8 @@ PRODUCT_PACKAGES += \
     Torch
 
 # Wifi
+PRODUCT_PACKAGES += QuarkWifiMacRandomization
+
 PRODUCT_PACKAGES += \
     hostapd \
     libnetcmdiface \

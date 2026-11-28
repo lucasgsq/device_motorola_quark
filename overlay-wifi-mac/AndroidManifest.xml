@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.quark.test.wifimacrandomization">
+    <application android:hasCode="false" android:label="Quark Wi-Fi MAC test" />
+    <overlay android:targetPackage="com.android.wifi.resources"
+        android:targetName="WifiCustomization"
+        android:resourcesMap="@xml/overlays"
+        android:isStatic="true"
+        android:priority="90" />
+</manifest>
