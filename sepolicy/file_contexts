@@ -110,7 +110,7 @@
 /(vendor|system/vendor)/bin/quark-camera-start u:object_r:mm-qcamerad_exec:s0
 
 # Exact metric endpoints read by the integrated SysInfo overlay.
-/sys/devices/fdb00000\.qcom,kgsl\-3d0/kgsl/kgsl\-3d0/gpubusy u:object_r:quark_overlay_gpu_metric:s0
+/sys/devices/fdb00000\.qcom,kgsl\-3d0/kgsl/kgsl\-3d0/gpubusy u:object_r:quark_gpu_busy:s0
 /sys/devices/fdb00000\.qcom,kgsl\-3d0/devfreq/fdb00000\.qcom,kgsl\-3d0/governor u:object_r:quark_overlay_gpu_metric:s0
 /sys/devices/qcom,cpubw\.35/devfreq/qcom,cpubw\.35/cur_freq u:object_r:quark_overlay_bus_metric:s0
 /sys/devices/qcom,cpubw\.35/devfreq/qcom,cpubw\.35/governor u:object_r:quark_overlay_bus_metric:s0

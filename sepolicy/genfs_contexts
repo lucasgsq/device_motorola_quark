@@ -45,7 +45,7 @@ genfscon proc /bus/pci/devices                                                  
 genfscon proc /sys/vm/swappiness                      u:object_r:proc_swap:s0
 
 # Exact metric endpoints read by the integrated SysInfo overlay.
-genfscon sysfs /devices/fdb00000.qcom,kgsl-3d0/kgsl/kgsl-3d0/gpubusy u:object_r:quark_overlay_gpu_metric:s0
+genfscon sysfs /devices/fdb00000.qcom,kgsl-3d0/kgsl/kgsl-3d0/gpubusy u:object_r:quark_gpu_busy:s0
 genfscon sysfs /devices/fdb00000.qcom,kgsl-3d0/devfreq/fdb00000.qcom,kgsl-3d0/governor u:object_r:quark_overlay_gpu_metric:s0
 genfscon sysfs /devices/qcom,cpubw.35/devfreq/qcom,cpubw.35/cur_freq u:object_r:quark_overlay_bus_metric:s0
 genfscon sysfs /devices/qcom,cpubw.35/devfreq/qcom,cpubw.35/governor u:object_r:quark_overlay_bus_metric:s0
