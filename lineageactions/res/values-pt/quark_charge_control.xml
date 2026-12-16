@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="quark_charge_control_title">Controle de carga</string>
+    <string name="quark_charge_mode_title">Velocidade de carregamento USB</string>
+    <string name="quark_charge_normal">Normal</string>
+    <string name="quark_charge_fast">Rápido</string>
+    <string name="quark_charge_limit_title">Limite de carga</string>
+    <string name="quark_charge_limit_off">Desativado</string>
+    <string name="quark_charge_mode_summary">%1$s. Reconecte o carregador USB para aplicar o modo.</string>
+    <string name="quark_charge_limit_summary">%1$s. A carga é retomada 3 pontos percentuais abaixo do limite.</string>
+    <string name="quark_charge_unavailable">O controle de carga está indisponível neste kernel.</string>
+    <string name="quark_charge_owner">%1$s. Só o usuário principal pode alterar esta configuração.</string>
+    <string name="quark_charge_save_error">Não foi possível salvar a configuração de carga.</string>
+</resources>

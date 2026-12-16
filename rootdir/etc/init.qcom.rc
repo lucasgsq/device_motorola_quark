@@ -285,6 +285,8 @@ on early-boot
     start vendor.qseecomd
 
 on boot
+    chown system system /sys/devices/f9925000.i2c/i2c-0/0-001c/charge_limit
+    chown system system /sys/devices/f9925000.i2c/i2c-0/0-001c/usb_charge_mode
     chown bluetooth bluetooth /sys/module/bluetooth_power/parameters/power
     chown bluetooth bluetooth /sys/class/rfkill/rfkill0/type
     chown bluetooth bluetooth /sys/class/rfkill/rfkill0/state

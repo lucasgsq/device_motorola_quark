@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="quark_charge_control_title">Charging control</string>
+    <string name="quark_charge_mode_title">USB charging speed</string>
+    <string name="quark_charge_normal">Normal</string>
+    <string name="quark_charge_fast">Fast</string>
+    <string name="quark_charge_limit_title">Charge limit</string>
+    <string name="quark_charge_limit_off">Off</string>
+    <string name="quark_charge_mode_summary">%1$s. Reconnect the USB charger to change how it negotiates.</string>
+    <string name="quark_charge_limit_summary">%1$s. Charging resumes 3 percentage points below the limit.</string>
+    <string name="quark_charge_unavailable">Charging control is unavailable on this kernel.</string>
+    <string name="quark_charge_owner">%1$s. Only the device owner can change this setting.</string>
+    <string name="quark_charge_save_error">Could not save the charging setting.</string>
+</resources>

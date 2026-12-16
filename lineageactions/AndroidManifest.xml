@@ -25,6 +25,29 @@
             </intent-filter>
         </receiver>
 
+        <receiver
+            android:name=".ChargeControlBootReceiver"
+            android:directBootAware="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <activity
+            android:name=".ChargeControlActivity"
+            android:exported="true"
+            android:label="@string/quark_charge_control_title"
+            android:theme="@style/LineageActions">
+            <intent-filter>
+                <action android:name="com.android.settings.action.IA_SETTINGS" />
+            </intent-filter>
+            <meta-data
+                android:name="com.android.settings.category"
+                android:value="com.android.settings.category.ia.battery" />
+        </activity>
+
         <service android:name="ServiceWrapper" android:permission="ServiceWrapper">
             <intent-filter>
                 <action android:name="ServiceWrapper"/>

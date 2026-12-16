@@ -1,0 +1,5 @@
+type quark_charge_control, fs_type, sysfs_type;
+
+allow system_app sysfs:dir search;
+allow system_app quark_charge_control:file { getattr open read write };
+allow vendor_init quark_charge_control:file { getattr setattr };
