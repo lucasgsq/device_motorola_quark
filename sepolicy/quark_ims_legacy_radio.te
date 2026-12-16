@@ -1,0 +1,4 @@
+allow quark_ims_registrar qmuxd_socket:dir { getattr open read search write add_name remove_name };
+allow quark_ims_registrar qmuxd_socket:sock_file { getattr create setattr read write unlink };
+allow quark_ims_registrar qmuxd:unix_stream_socket connectto;
+allow quark_ims_registrar smem_log_device:chr_file { getattr open read write ioctl };

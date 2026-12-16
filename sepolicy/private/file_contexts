@@ -1,0 +1,2 @@
+/(vendor|system/vendor)/bin/quark_ims_(uim_identity|uim_aka|dms_identity)    u:object_r:quark_ims_qmi_exec:s0
+/system/bin/quark_ims_supervisor    u:object_r:quark_ims_registrar_exec:s0

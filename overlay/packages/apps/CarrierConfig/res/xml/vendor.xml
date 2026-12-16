@@ -28,4 +28,8 @@
         <boolean name="support_tdscdma_bool" value="false" />
         <string-array name="support_tdscdma_roaming_networks_string_array" num="0" />
     </carrier_config>
+    <carrier_config mcc="724" mnc="11" spn="Inter Cel">
+        <boolean name="carrier_volte_available_bool" value="true" />
+        <boolean name="carrier_wfc_ims_available_bool" value="true" />
+    </carrier_config>
 </carrier_config_list>

@@ -155,6 +155,12 @@ VENDOR_SECURITY_PATCH := 2018-01-01
 # SELinux
 include device/qcom/sepolicy-legacy/sepolicy.mk
 
+# Keep the Quark userdebug build on the regular legacy SELinux policy.
+ifeq ($(TARGET_BUILD_VARIANT),userdebug)
+BOARD_VENDOR_SEPOLICY_DIRS := $(filter-out device/qcom/sepolicy-legacy/test,$(BOARD_VENDOR_SEPOLICY_DIRS))
+SELINUX_IGNORE_NEVERALLOWS := false
+endif
+
 BOARD_VENDOR_SEPOLICY_DIRS += $(QUARK_PATH)/sepolicy
 BOARD_PLAT_PRIVATE_SEPOLICY_DIR += $(QUARK_PATH)/sepolicy/private
 
@@ -224,3 +230,6 @@ TARGET_LD_SHIM_LIBS := \
 # Netmgrd
 TARGET_USES_PRE_UPLINK_FEATURES_NETMGRD := true
 
+BOARD_PLAT_PUBLIC_SEPOLICY_DIR += device/motorola/quark/sepolicy/ims-public
+
+BOARD_QUARK_IMS_RADIO_COMPAT := true

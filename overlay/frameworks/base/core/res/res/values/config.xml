@@ -398,4 +398,5 @@
          available on some devices. -->
     <bool name="config_enableHapticTextHandle">true</bool>
     
+    <bool name="config_device_wfc_ims_available">true</bool>
 </resources>

@@ -28,6 +28,11 @@ $(call inherit-product, vendor/motorola/quark/quark-vendor.mk)
 # Overlay
 DEVICE_PACKAGE_OVERLAYS += $(LOCAL_PATH)/overlay
 
+# IMS for Quark user and userdebug builds.
+DEVICE_PACKAGE_OVERLAYS += $(LOCAL_PATH)/overlay-ims-diagnostic
+PRODUCT_PACKAGES += QuarkImsDiagnostic
+PRODUCT_COPY_FILES += $(LOCAL_PATH)/permissions/quark-ims-diagnostic.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/quark-ims-diagnostic.xml
+
 # Device identifier. This must come after all inclusions
 PRODUCT_RELEASE_NAME := Moto MAXX
 PRODUCT_DEVICE := quark
@@ -424,3 +429,20 @@ PRODUCT_PACKAGES += quark-camera-start quark-camera-data.rc
 
 # Optional USB power-on support, controlled by the owner in LineageActions.
 PRODUCT_PACKAGES += quark-usb-autoboot
+
+# Native Quark IMS registrar and radio compatibility components.
+PRODUCT_PACKAGES += \
+    quark-ims-registrar \
+    quark_ims_supervisor \
+    quark_ims_uim_identity \
+    quark_ims_uim_aka \
+    quark_ims_dms_identity \
+    libquark_ims_radio_compat
+
+# Select the IMS registrar before telephony binds.
+PRODUCT_SYSTEM_DEFAULT_PROPERTIES += ro.quark.ims.enabled=1
+PRODUCT_COPY_FILES += device/motorola/quark/ims-registrar/quark-ims-registrar.rc:system/etc/init/quark-ims-registrar.rc
+
+PRODUCT_COPY_FILES += $(LOCAL_PATH)/permissions/privapp-permissions-quark-ims.xml:system/etc/permissions/privapp-permissions-quark-ims.xml
+
+PRODUCT_COPY_FILES += device/motorola/quark/permissions/quark-ipsec-tunnels.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/quark-ipsec-tunnels.xml

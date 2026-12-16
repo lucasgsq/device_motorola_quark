@@ -1,0 +1,9 @@
+service quark_ims_registrar /system/bin/quark_ims_supervisor --boot
+    class late_start
+    user root
+    group root inet radio
+    capabilities NET_ADMIN NET_RAW
+    disabled
+
+on property:sys.boot_completed=1 && property:ro.quark.ims.enabled=1
+    start quark_ims_registrar

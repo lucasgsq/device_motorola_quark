@@ -1,0 +1,53 @@
+type quark_ims_registrar_exec, exec_type, system_file_type, file_type;
+type quark_ims_qmi_exec, exec_type, vendor_file_type, file_type;
+
+init_daemon_domain(quark_ims_registrar)
+net_domain(quark_ims_registrar)
+binder_use(quark_ims_registrar)
+hwbinder_use(quark_ims_registrar)
+binder_call(quark_ims_registrar, system_server)
+allow system_server quark_ims_registrar:binder { call transfer };
+allow system_server quark_ims_registrar:fifo_file { getattr read write };
+binder_call(quark_ims_registrar, radio)
+binder_call(quark_ims_registrar, audioserver)
+allow audioserver quark_ims_registrar:binder { call transfer };
+binder_call(quark_ims_registrar, mediametrics)
+binder_call(quark_ims_registrar, mediaserver)
+allow quark_ims_registrar {
+  activity_service appops_service audio_service audioserver_service
+  connectivity_service content_service ipsec_service mediametrics_service mediaserver_service
+  package_service permission_service radio_service registry_service settings_service
+}:service_manager find;
+hal_client_domain(quark_ims_registrar, hal_codec2)
+hal_client_domain(quark_ims_registrar, hal_omx)
+hal_client_domain(quark_ims_registrar, hal_allocator)
+
+system_internal_prop(quark_ims_enabled_prop)
+get_prop(quark_ims_registrar, quark_ims_enabled_prop)
+get_prop(radio, quark_ims_enabled_prop)
+system_internal_prop(quark_ims_voice_grant_prop)
+set_prop(radio, quark_ims_voice_grant_prop)
+get_prop(quark_ims_registrar, quark_ims_voice_grant_prop)
+get_prop(quark_ims_registrar, radio_prop)
+get_prop(quark_ims_registrar, device_config_runtime_native_boot_prop)
+allow quark_ims_registrar { shell_exec system_file toolbox_exec zygote_exec quark_ims_qmi_exec }:file rx_file_perms;
+allow quark_ims_registrar dalvikcache_data_file:dir { getattr search };
+allow quark_ims_registrar dalvikcache_data_file:file { getattr open read map };
+allow quark_ims_registrar sysfs:dir r_dir_perms;
+allow quark_ims_registrar sysfs:file { getattr open read };
+allow quark_ims_registrar vendor_overlay_file:dir r_dir_perms;
+allow quark_ims_registrar self:process execmem;
+allow quark_ims_registrar self:global_capability_class_set { net_admin net_raw };
+allow quark_ims_registrar self:netlink_xfrm_socket { create_socket_perms_no_ioctl nlmsg_read nlmsg_write };
+allow quark_ims_registrar self:socket create_socket_perms_no_ioctl;
+
+# Registration, call state and microphone relay use authenticated local sockets.
+allow radio quark_ims_registrar:unix_stream_socket connectto;
+allow quark_ims_registrar radio:unix_stream_socket connectto;
+write_logd(quark_ims_registrar)
+
+# VoWiFi IKE services and the UDP encapsulation socket delegated by IpSecService.
+allow quark_ims_registrar { alarm_service power_service thermal_service }:service_manager find;
+allow quark_ims_registrar system_server:udp_socket { getattr getopt ioctl read setopt write };
+# The diagnostic registrar routes only the authenticated inner address.
+allow quark_ims_registrar self:netlink_route_socket nlmsg_write;

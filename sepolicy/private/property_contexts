@@ -1,0 +1,2 @@
+ro.quark.ims.enabled    u:object_r:quark_ims_enabled_prop:s0    exact    bool
+sys.quark.ims.voice_grant    u:object_r:quark_ims_voice_grant_prop:s0    exact    string

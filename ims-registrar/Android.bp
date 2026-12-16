@@ -1,0 +1,50 @@
+java_library {
+    name: "quark-ims-registrar",
+    srcs: ["src/**/*.java"],
+    installable: true,
+}
+
+sh_binary {
+    name: "quark_ims_supervisor",
+    src: "quark_ims_supervisor.sh",
+}
+
+cc_binary {
+    name: "quark_ims_uim_identity",
+    vendor: true,
+    compile_multilib: "32",
+    srcs: ["native/quark-uim-identity-pipe.c"],
+    shared_libs: ["libdl"],
+}
+
+cc_binary {
+    name: "quark_ims_uim_aka",
+    vendor: true,
+    compile_multilib: "32",
+    srcs: ["native/quark-uim-aka-apdu.c"],
+    shared_libs: ["libdl"],
+}
+
+cc_binary {
+    name: "quark_ims_dms_identity",
+    vendor: true,
+    compile_multilib: "32",
+    srcs: ["native/quark-dms-instance.c"],
+    shared_libs: ["libdl"],
+}
+
+cc_library_shared {
+    name: "libquark_ims_radio_compat",
+    vendor: true,
+    compile_multilib: "32",
+    srcs: [
+        "radio-compat/quark_ims_pcscf_parse.c",
+        "radio-compat/quark_ims_pcscf_session.c",
+        "radio-compat/quark_ims_qdp_pco.c",
+        "radio-compat/quark_ims_qmi_preload.c",
+        "radio-compat/quark_ims_ril_converter.c",
+        "radio-compat/quark_ims_wds_lifecycle.c",
+    ],
+    shared_libs: ["libdl"],
+    ldflags: ["-Wl,-z,global"],
+}

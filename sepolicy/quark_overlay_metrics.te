@@ -32,5 +32,5 @@ neverallow system_app quark_overlay_bus_metric:file { write append create setatt
 # Follow the KGSL devfreq link without granting access to other control files.
 allow system_app sysfs_kgsl:lnk_file { getattr read };
 
-# Let apps read the usage counter without exposing the GPU governor.
-allow appdomain quark_gpu_busy:file { getattr open read };
+# Keep GPU counters visible to apps within the legacy SELinux policy.
+allow { appdomain -isolated_app } quark_gpu_busy:file { getattr open read };
