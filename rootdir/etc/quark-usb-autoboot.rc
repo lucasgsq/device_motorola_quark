@@ -7,6 +7,7 @@ on post-fs
 # No calibration files are written and the normal /persist mount is untouched.
 on charger
     setprop sys.quark.usb_autoboot_enabled 0
+    setprop sys.quark.usb_autoboot_min_capacity 5
     setprop sys.quark.usb_autoboot_active 0
     mkdir /dev/quark-usb-pref 0750 root system
     wait /dev/block/platform/msm_sdcc.1/by-name/persist 5

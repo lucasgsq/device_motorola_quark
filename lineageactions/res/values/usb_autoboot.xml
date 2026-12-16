@@ -4,4 +4,6 @@
     <string name="quark_usb_boot_title">Power on when USB is connected</string>
     <string name="quark_usb_boot_summary">Starts Android from powered-off charging when the battery has enough charge. Applies to this device.</string>
     <string name="quark_usb_boot_save_error">Could not save the USB power-on setting.</string>
+    <string name="quark_usb_boot_min_capacity_title">Minimum charge to start</string>
+    <string name="quark_usb_boot_min_capacity_summary">Waits in charger mode until the battery reaches %1$s.</string>
 </resources>

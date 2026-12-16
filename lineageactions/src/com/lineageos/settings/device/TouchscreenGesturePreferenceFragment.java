@@ -17,14 +17,17 @@ package com.lineageos.settings.device;
 
 import android.app.ActionBar;
 import android.os.Bundle;
-import android.os.UserHandle;
+import android.os.UserManager;
 import android.widget.Toast;
 import android.provider.Settings;
 import androidx.preference.Preference;
 import androidx.preference.PreferenceCategory;
 import androidx.preference.Preference.OnPreferenceChangeListener;
 import androidx.preference.PreferenceFragment;
+import androidx.preference.SeekBarPreference;
 import androidx.preference.SwitchPreference;
+
+import java.text.NumberFormat;
 
 import android.view.Menu;
 import android.view.MenuItem;
@@ -36,6 +39,7 @@ Preference.OnPreferenceChangeListener {
     private static final String SWITCH_AMBIENT_DISPLAY = "ambient_display_switch";
     private SwitchPreference mSwitchAmbientDisplay;
     private SwitchPreference mUsbAutoBoot;
+    private SeekBarPreference mUsbAutoBootMinimum;
 
     @Override
     public void onCreatePreferences(Bundle savedInstanceState, String rootKey) {
@@ -48,7 +52,14 @@ Preference.OnPreferenceChangeListener {
 
         mUsbAutoBoot = (SwitchPreference) findPreference("usb_auto_boot");
         mUsbAutoBoot.setOnPreferenceChangeListener(this);
-        mUsbAutoBoot.setEnabled(UserHandle.myUserId() == UserHandle.USER_SYSTEM);
+        boolean owner = isOwner();
+        mUsbAutoBoot.setEnabled(owner);
+
+        mUsbAutoBootMinimum = findPreference("usb_auto_boot_min_capacity");
+        mUsbAutoBootMinimum.setMin(UsbAutoBootSettings.MIN_CAPACITY);
+        mUsbAutoBootMinimum.setMax(UsbAutoBootSettings.MAX_CAPACITY);
+        mUsbAutoBootMinimum.setEnabled(owner);
+        mUsbAutoBootMinimum.setOnPreferenceChangeListener(this);
 
         updateState();
     }
@@ -63,18 +74,42 @@ Preference.OnPreferenceChangeListener {
         if (mUsbAutoBoot != null) {
             mUsbAutoBoot.setChecked(UsbAutoBootSettings.isEnabled());
         }
+        if (mUsbAutoBootMinimum != null) {
+            int minimum = UsbAutoBootSettings.getMinimumCapacity();
+            mUsbAutoBootMinimum.setValue(minimum);
+            updateMinimumSummary(minimum);
+        }
         if (mSwitchAmbientDisplay != null)
             mSwitchAmbientDisplay.setChecked(LineageActionsSettings.isDozeEnabled(getActivity().getContentResolver()));
+    }
+
+    private void updateMinimumSummary(int minimum) {
+        String percent = NumberFormat.getPercentInstance().format(minimum / 100.0);
+        mUsbAutoBootMinimum.setSummary(getString(R.string.quark_usb_boot_min_capacity_summary, percent));
+    }
+
+    private boolean isOwner() {
+        UserManager users = getActivity().getSystemService(UserManager.class);
+        return users != null && users.isSystemUser();
     }
 
     @Override
     public boolean onPreferenceChange(Preference preference, Object objValue) {
         if (preference == mUsbAutoBoot) {
-            if (UserHandle.myUserId() != UserHandle.USER_SYSTEM
-                    || !UsbAutoBootSettings.setEnabled((Boolean) objValue)) {
+            if (!isOwner() || !UsbAutoBootSettings.setEnabled((Boolean) objValue)) {
                 Toast.makeText(getActivity(), R.string.quark_usb_boot_save_error, Toast.LENGTH_LONG).show();
                 return false;
             }
+            return true;
+        }
+        if (preference == mUsbAutoBootMinimum) {
+            int minimum = (Integer) objValue;
+            if (!isOwner()
+                    || !UsbAutoBootSettings.setMinimumCapacity(minimum)) {
+                Toast.makeText(getActivity(), R.string.quark_usb_boot_save_error, Toast.LENGTH_LONG).show();
+                return false;
+            }
+            updateMinimumSummary(minimum);
             return true;
         }
         if (preference == mSwitchAmbientDisplay) {

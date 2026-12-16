@@ -4,4 +4,6 @@
     <string name="quark_usb_boot_title">Ligar automaticamente ao conectar USB</string>
     <string name="quark_usb_boot_summary">Inicia o Android ao conectar o USB com o aparelho desligado, quando houver carga suficiente. Vale para este aparelho.</string>
     <string name="quark_usb_boot_save_error">Não foi possível salvar a opção de inicialização por USB.</string>
+    <string name="quark_usb_boot_min_capacity_title">Carga mínima para iniciar</string>
+    <string name="quark_usb_boot_min_capacity_summary">Aguarda no modo de carregamento até a bateria chegar a %1$s.</string>
 </resources>

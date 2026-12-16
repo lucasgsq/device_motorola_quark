@@ -15,7 +15,8 @@
      limitations under the License.
 -->
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
-        xmlns:settings="http://schemas.android.com/apk/res/com.android.settings">
+        xmlns:settings="http://schemas.android.com/apk/res/com.android.settings"
+        xmlns:app="http://schemas.android.com/apk/res-auto">
 
     <PreferenceCategory
         android:key="user_aware_display_key"
@@ -111,6 +112,13 @@
             android:title="@string/quark_usb_boot_title"
             android:summary="@string/quark_usb_boot_summary"
             android:persistent="false" />
+
+        <SeekBarPreference
+            android:key="usb_auto_boot_min_capacity"
+            android:title="@string/quark_usb_boot_min_capacity_title"
+            android:dependency="usb_auto_boot"
+            android:persistent="false"
+            app:showSeekBarValue="true" />
     </PreferenceCategory>
 
 </PreferenceScreen>
