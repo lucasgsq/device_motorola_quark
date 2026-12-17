@@ -66,15 +66,6 @@
                 android:value="primary_profile_only" />
         </activity>
 
-        <receiver
-            android:name=".DisplayResolutionController$RollbackReceiver"
-            android:directBootAware="true"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
-            </intent-filter>
-        </receiver>
-
         <service android:name="ServiceWrapper" android:permission="ServiceWrapper">
             <intent-filter>
                 <action android:name="ServiceWrapper"/>

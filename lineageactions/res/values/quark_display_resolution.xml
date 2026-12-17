@@ -4,12 +4,5 @@
     <string name="quark_resolution_hd">HD (720p)</string>
     <string name="quark_resolution_fhd">Full HD (1080p)</string>
     <string name="quark_resolution_qhd">Quad HD (1440p)</string>
-    <string name="quark_resolution_confirm_title">Keep this resolution?</string>
-    <string name="quark_resolution_keep">Keep</string>
-    <string name="quark_resolution_revert">Revert</string>
     <string name="quark_resolution_error">Couldn’t change the screen resolution.</string>
-    <plurals name="quark_resolution_countdown">
-        <item quantity="one">The previous resolution will return in %d second.</item>
-        <item quantity="other">The previous resolution will return in %d seconds.</item>
-    </plurals>
 </resources>
