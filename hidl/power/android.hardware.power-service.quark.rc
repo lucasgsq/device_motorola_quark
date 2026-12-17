@@ -1,3 +1,12 @@
+on early-boot
+    chown system system /sys/devices/fdb00000.qcom,kgsl-3d0/devfreq/fdb00000.qcom,kgsl-3d0/min_freq
+
+on property:init.svc.vendor.power=restarting
+    write /sys/devices/fdb00000.qcom,kgsl-3d0/devfreq/fdb00000.qcom,kgsl-3d0/min_freq 240000000
+
+on property:init.svc.vendor.power=stopped
+    write /sys/devices/fdb00000.qcom,kgsl-3d0/devfreq/fdb00000.qcom,kgsl-3d0/min_freq 240000000
+
 service vendor.power /vendor/bin/hw/android.hardware.power-service.quark
     class hal
     user system

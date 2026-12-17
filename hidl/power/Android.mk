@@ -9,6 +9,9 @@ LOCAL_SHARED_LIBRARIES := \
     libcutils \
     libdl \
     libbase \
+    libbinder \
+    libgui_vendor \
+    libui \
     libutils \
     android.hardware.power-ndk_platform \
     vendor.lineage.power-ndk_platform \
@@ -23,6 +26,7 @@ LOCAL_SRC_FILES := \
     utils.c \
     list.c \
     hint-data.c \
+    GpuInteractionBoost.cpp \
     Power.cpp \
     LineagePower.cpp \
     main.cpp
@@ -41,6 +45,7 @@ ifeq ($(TARGET_USES_INTERACTION_BOOST),true)
 endif
 
 LOCAL_MODULE := android.hardware.power-service.quark
+LOCAL_REQUIRED_MODULES := libgui_vendor
 LOCAL_INIT_RC := android.hardware.power-service.quark.rc
 LOCAL_MODULE_TAGS := optional
 LOCAL_CFLAGS += -Wno-unused-parameter -Wno-unused-variable

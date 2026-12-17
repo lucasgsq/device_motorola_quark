@@ -68,6 +68,9 @@ allow adspd sysfs_c55_ctrl:dir r_dir_perms;
 allow init sysfs_binder:file write;
 
 #Init.rc chmod
+allow init quark_gpu_min_freq:file { getattr open setattr write };
+allow vendor_init quark_gpu_min_freq:file setattr;
+
 allow init {
     sysfs_bluetooth_writable
     sysfs_devices_system_cpu

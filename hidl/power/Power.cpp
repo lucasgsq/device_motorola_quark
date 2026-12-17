@@ -94,6 +94,7 @@ ndk::ScopedAStatus Power::setMode(Mode type, bool enabled) {
             power_hint(POWER_HINT_LAUNCH, enabled ? &enabled : NULL);
             break;
         case Mode::INTERACTIVE:
+            gpuBoost_.setInteractive(enabled);
             setInteractive(enabled);
             break;
         case Mode::SUSTAINED_PERFORMANCE:
@@ -139,6 +140,7 @@ ndk::ScopedAStatus Power::setBoost(Boost type, int32_t durationMs) {
     switch (type) {
         case Boost::INTERACTION:
             power_hint(POWER_HINT_INTERACTION, &durationMs);
+            gpuBoost_.hint(durationMs);
             break;
         default:
             LOG(INFO) << "Boost " << static_cast<int32_t>(type) << "Not Supported";
