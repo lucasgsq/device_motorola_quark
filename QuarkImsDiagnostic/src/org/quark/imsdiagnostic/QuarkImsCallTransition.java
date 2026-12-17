@@ -9,6 +9,7 @@ final class QuarkImsCallTransition {
     private final ImsCallProfile profile;
     private final boolean outgoing;
     private QuarkImsRegistration.CallState previous;
+    private boolean progressed;
     private boolean connected;
     private boolean ended;
 
@@ -28,6 +29,7 @@ final class QuarkImsCallTransition {
         switch (state) {
             case ALERTING:
                 if (outgoing && !connected) {
+                    progressed = true;
                     listener.callSessionProgressing(profile.getMediaProfile());
                 }
                 break;
@@ -48,7 +50,8 @@ final class QuarkImsCallTransition {
                 ended = true;
                 ImsReasonInfo reason = new ImsReasonInfo(
                         ImsReasonInfo.CODE_UNSPECIFIED, 0, null);
-                if (outgoing && !connected) {
+                // Android clears its pending outgoing call when progress is reported.
+                if (outgoing && !progressed && !connected) {
                     listener.callSessionInitiatedFailed(reason);
                 } else {
                     listener.callSessionTerminated(reason);
