@@ -62,10 +62,9 @@ PRODUCT_PROPERTY_OVERRIDES += \
 # FRP
 PRODUCT_PROPERTY_OVERRIDES +=ro.frp.pst=/dev/block/platform/msm_sdcc.1/by-name/frp
 
-# GLES doesn't support secure display, to allow google play movies
-# and other apps that require a secure display we need to enable this:
+# Enable hardware display composition on Quark.
 PRODUCT_PROPERTY_OVERRIDES += \
-    persist.hwc.mdpcomp.enable=false \
+    persist.hwc.mdpcomp.enable=true \
     debug.mdpcomp.logs=0
 
 # GPS
