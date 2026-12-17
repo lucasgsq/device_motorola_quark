@@ -65,7 +65,8 @@ public final class DisplayResolutionActivity extends Activity {
             return;
         }
         if (DisplayResolutionController.preview(this, width)) {
-            showConfirmation();
+            // Build the confirmation window with the new display metrics.
+            recreate();
         } else {
             refreshSelection();
             showError();

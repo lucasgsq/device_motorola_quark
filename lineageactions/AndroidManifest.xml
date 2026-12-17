@@ -51,7 +51,6 @@
 
         <activity
             android:name=".DisplayResolutionActivity"
-            android:configChanges="density|orientation|screenLayout|screenSize|smallestScreenSize"
             android:exported="true"
             android:label="@string/quark_display_resolution"
             android:permission="android.permission.WRITE_SECURE_SETTINGS"
