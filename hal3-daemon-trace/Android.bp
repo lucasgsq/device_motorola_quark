@@ -1,0 +1,7 @@
+cc_library_shared {
+    name: "libquark_camera_daemon_trace",
+    vendor: true,
+    srcs: ["daemon_trace.cpp"],
+    compile_multilib: "32",
+    shared_libs: ["libdl", "liblog"],
+}

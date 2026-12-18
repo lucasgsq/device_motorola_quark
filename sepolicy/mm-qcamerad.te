@@ -15,7 +15,23 @@ allow mm-qcamerad camera_socket:fifo_file unlink;
 allow mm-qcamerad system_data_root_file:dir search;
 allow mm-qcamerad camera_data_file:dir { open read getattr search write add_name remove_name };
 allow mm-qcamerad camera_data_file:file link;
+allow mm-qcamerad camera_data_file:file { create open write append getattr setattr };
 # The migration entrypoint execs the original vendor daemon in the same domain.
 allow mm-qcamerad mm-qcamerad_exec:file execute_no_trans;
 allow mm-qcamerad permission_service:service_manager { find };
 # libAlAisLib.so now uses a PIC finalizer; loader text relocations are not required.
+
+get_prop(mm-qcamerad, quark_hal3_prop);
+get_prop(mm-qcamerad, camera_prop);
+
+# The opt-in bootstrap invokes the platform linker to avoid secure-exec preload filtering.
+allow mm-qcamerad system_linker_exec:file execute_no_trans;
+allow mm-qcamerad self:capability { setgid setuid };
+
+# Quark HAL3 ROM
+type_transition mm-qcamerad camera_data_file:file quark_hal3_request_map "quark-hal3-request-map-rom.bin";
+allow mm-qcamerad quark_hal3_request_map:file create_file_perms;
+
+type_transition mm-qcamerad camera_data_file:file quark_hal3_request_map "quark-hal3-front-axi.lock";
+type_transition mm-qcamerad camera_data_file:file quark_hal3_request_map "quark-hal3-front-video.lock";
+allow mm-qcamerad quark_hal3_request_map:file lock;

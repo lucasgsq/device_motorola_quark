@@ -427,6 +427,18 @@ PRODUCT_COPY_FILES += \
 # Preserve the legacy face album before starting the camera daemon.
 PRODUCT_PACKAGES += quark-camera-start quark-camera-data.rc
 
+# QUARK HAL3 ROM
+PRODUCT_PACKAGES += \
+    camera.quark_hal3_test \
+    libquark_camera_hal3_probe_override \
+    libquark_camera_hal3_daemon_adapter \
+    libquark_camera_daemon_trace \
+    libquark_hal3_jpeg_recycle \
+    libquark_hal3_jpeg_route \
+    quark_camera_daemon_launcher
+
+PRODUCT_PROPERTY_OVERRIDES += ro.hardware.camera=quark_hal3_test
+
 # Optional USB power-on support, controlled by the owner in LineageActions.
 PRODUCT_PACKAGES += quark-usb-autoboot
 

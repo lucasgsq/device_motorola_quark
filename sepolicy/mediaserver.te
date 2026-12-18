@@ -29,4 +29,14 @@ get_prop(mediaserver, exported_camera_prop)
 
 # Client side of the private mm-qcamera-daemon socket directory.
 allow mediaserver camera_socket:dir search;
+allow mediaserver camera_data_file:dir search;
+allow mediaserver camera_data_file:file r_file_perms;
 unix_socket_connect(mediaserver, camera, mm-qcamerad)
+
+get_prop(mediaserver, quark_hal3_prop);
+
+# Quark HAL3 ROM
+type quark_hal3_request_map, file_type, data_file_type, core_data_file_type;
+allow mediaserver quark_hal3_request_map:file { getattr open read };
+
+allow mediaserver quark_hal3_request_map:file lock;

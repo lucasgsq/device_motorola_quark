@@ -1,0 +1,8 @@
+cc_binary {
+    name: "quark_camera_daemon_launcher",
+    srcs: ["launcher.cpp"],
+    compile_multilib: "32",
+    vendor: true,
+    shared_libs: ["libdl"],
+    required: ["libquark_hal3_jpeg_recycle", "libquark_hal3_jpeg_route"],
+}

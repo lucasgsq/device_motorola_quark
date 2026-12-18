@@ -1,0 +1,11 @@
+// Camera HAL3 module selected by the Quark product configuration.
+cc_library_shared {
+    name: "camera.quark_hal3_test",
+    proprietary: true,
+    srcs: ["CameraHal3Module.cpp"],
+    compile_multilib: "32",
+    relative_install_path: "hw",
+    header_libs: ["libhardware_headers"],
+    shared_libs: ["libhardware", "libcamera_metadata", "libcutils", "libdl", "liblog", "libui", "libutils"],
+    cflags: ["-Wno-missing-field-initializers"],
+}

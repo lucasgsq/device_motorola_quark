@@ -1,0 +1,9 @@
+// Experimental daemon adapter; packaged only for the opt-in provider smoke test.
+cc_library_shared {
+    name: "libquark_camera_hal3_daemon_adapter",
+    proprietary: true,
+    srcs: ["DaemonAdapter.cpp"],
+    compile_multilib: "32",
+    shared_libs: ["libdl", "liblog"],
+    ldflags: ["-Wl,-z,global"],
+}

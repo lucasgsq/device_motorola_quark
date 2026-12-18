@@ -108,6 +108,7 @@
 # Persistent private album and its native migration entrypoint.
 /data/cam(/.*)?                         u:object_r:camera_data_file:s0
 /(vendor|system/vendor)/bin/quark-camera-start u:object_r:mm-qcamerad_exec:s0
+/(vendor|system/vendor)/bin/quark_camera_daemon_launcher u:object_r:mm-qcamerad_exec:s0
 
 # Exact metric endpoints read by the integrated SysInfo overlay.
 /sys/devices/fdb00000\.qcom,kgsl\-3d0/kgsl/kgsl\-3d0/gpubusy u:object_r:quark_gpu_busy:s0
@@ -118,3 +119,8 @@
 # Owner-controlled physical USB boot preference.
 /persist/quark_usb_boot(/.*)? u:object_r:quark_usb_boot_config_file:s0
 /system/bin/quark-usb-autoboot u:object_r:charger_exec:s0
+
+/data/cam/quark-hal3-request-map-rom\.bin u:object_r:quark_hal3_request_map:s0
+
+/data/cam/quark-hal3-front-axi\.lock u:object_r:quark_hal3_request_map:s0
+/data/cam/quark-hal3-front-video\.lock u:object_r:quark_hal3_request_map:s0

@@ -3,11 +3,15 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <grp.h>
+#include <stdlib.h>
 #include <fcntl.h>
+#include "../hal3-integration/FrontVideoScope.h"
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #ifndef QUARK_MIGRATE_TEST
 #include <android/log.h>
@@ -103,6 +107,7 @@ done:
     return result;
 }
 
+
 #ifdef QUARK_MIGRATE_TEST
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
@@ -114,13 +119,47 @@ int main(int argc, char **argv) {
 #else
 int main(void) {
     if (getuid() != 1006 || getgid() != 1006) {
-        REPORT("Unexpected camera credentials; refusing startup"); return 1;
+        REPORT("Unexpected camera credentials");
+        return 1;
     }
     if (migrate("/data/fdAlbum", "/data/cam", 1006) < 0) {
-        REPORT("Album migration failed; daemon not started: %s", strerror(errno)); return 1;
+        REPORT("Album migration failed: %s", strerror(errno));
+        return 1;
     }
-    execl("/vendor/bin/mm-qcamera-daemon", "mm-qcamera-daemon", (char *)NULL);
-    REPORT("Cannot execute camera daemon: %s", strerror(errno));
+    // The frontend shares these locks through the camera group.
+    // The files can persist across boots; a lock only lives with an open fd.
+    const char *const scopes[] = {QUARK_FRONT_AXI_SCOPE, QUARK_FRONT_VIDEO_SCOPE};
+    for (size_t i = 0; i < sizeof(scopes) / sizeof(scopes[0]); ++i) {
+        const int fd = open(scopes[i], O_RDONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0640);
+        if (fd < 0) {
+            REPORT("Cannot open HAL3 front scope: %s", strerror(errno));
+            continue;
+        }
+        if (fchmod(fd, 0640) < 0)
+            REPORT("Cannot set HAL3 front scope permissions: %s", strerror(errno));
+        close(fd);
+    }
+    const struct { const char *key; const char *value; } flags[] = {
+        {"QUARK_HAL3_DAEMON_ADAPTER_TEST", "1"},
+        {"QUARK_HAL3_QUEUE_STARTUP_WAIT_TEST", "0"},
+        {"QUARK_HAL3_SINGLE_DIVERT_TEST", "1"},
+        {"QUARK_HAL3_NATIVE_STILL_SELECTOR_TEST", "1"},
+        {"QUARK_HAL3_REPEAT_SETTINGS_TEST", "1"},
+        {"QUARK_HAL3_NATIVE_POOL_TEST", "0"},
+        {"QUARK_HAL3_SEVEN_BUFFER_CYCLE_TEST", "0"},
+        {"QUARK_HAL3_AF_LIFETIME_TEST", "1"},
+        {"QUARK_HAL3_PASSIVE_AF_STATE_BRIDGE_TEST", "1"},
+        {"QUARK_HAL3_SENSOR_MODE_TRACE", "1"},
+    };
+    for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); ++i) {
+        if (setenv(flags[i].key, flags[i].value, 1) < 0) {
+            REPORT("Cannot set camera launch configuration: %s", strerror(errno));
+            return 1;
+        }
+    }
+    execl("/vendor/bin/quark_camera_daemon_launcher",
+          "quark_camera_daemon_launcher", "--launch", (char *)NULL);
+    REPORT("quark_start_rom_camera: %s", strerror(errno));
     return 1;
 }
 #endif

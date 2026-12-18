@@ -6,3 +6,5 @@ ro.hw.revision              u:object_r:hw_rev_prop:s0
 rmtfs.                      u:object_r:rmtfs_prop:s0
 hw.aov.                     u:object_r:adspd_prop:s0
 persist.vendor.timeadjust   u:object_r:vendor_timekeep_prop:s0
+
+ro.vendor.camera.hal3.experimental u:object_r:quark_hal3_prop:s0

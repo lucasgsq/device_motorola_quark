@@ -1,0 +1,8 @@
+cc_library_shared {
+    name: "libquark_camera_hal3_probe_override",
+    ldflags: ["-Wl,-z,global"],
+    srcs: ["hal3_override.cpp", "JpegCompat.c"],
+    header_libs: ["libhardware_headers"],
+    compile_multilib: "32",
+    shared_libs: ["libdl", "libcutils", "libcamera_client", "libcamera_metadata", "liblog"],
+}

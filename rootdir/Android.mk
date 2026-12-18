@@ -120,7 +120,7 @@ LOCAL_MODULE_TAGS := optional
 LOCAL_VENDOR_MODULE := true
 LOCAL_SRC_FILES := camera_start.c
 LOCAL_CFLAGS := -std=c11 -Wall -Wextra -Werror
-LOCAL_SHARED_LIBRARIES := liblog
+LOCAL_SHARED_LIBRARIES := libcutils liblog
 include $(BUILD_EXECUTABLE)
 
 # Core init prepares the core-data directory; vendor_init must not gain access.
