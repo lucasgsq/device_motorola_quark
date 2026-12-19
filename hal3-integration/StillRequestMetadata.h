@@ -6,6 +6,7 @@
 struct QuarkHal3SubmittedRequest {
     uint32_t frame;
     uint32_t flags;
+    uint32_t backend_first_frame;
 };
 
 constexpr uint32_t QUARK_HAL3_SUBMITTED_STILL = 1u;

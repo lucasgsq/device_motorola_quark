@@ -360,6 +360,30 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
             uint32_t sensor_frame = 0;
             std::memcpy(&sensor_frame, descriptor + 0x14, sizeof(sensor_frame));
             if (const char* path = std::getenv("QUARK_HAL3_REQUEST_MAP_PATH")) {
+                QuarkHal3SubmittedRequest submission{};
+                uint32_t submitted_frame_v215 = 0;
+                bool have_submitted_frame_v215 = false;
+                const char* metadata_submitted_media_path_v218 =
+                        "/data/misc/media/quark-submitted-frame.bin";
+                const int submitted_fd_v218 = open(
+                        metadata_submitted_media_path_v218,
+                        O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+                if (submitted_fd_v218 >= 0) {
+                    const ssize_t bytes = pread(submitted_fd_v218, &submission,
+                                                sizeof(submission), 0);
+                    have_submitted_frame_v215 = bytes >=
+                            static_cast<ssize_t>(sizeof(submission.frame));
+                    submitted_frame_v215 = submission.frame;
+                    close(submitted_fd_v218);
+                }
+
+                const uint32_t backend_first_frame =
+                        have_submitted_frame_v215 ? submission.backend_first_frame : 0;
+                const auto belongs_to_backend = [&](uint32_t android_frame) {
+                    return !backend_first_frame ||
+                            static_cast<int32_t>(android_frame - backend_first_frame) >= 0;
+                };
+
                 bool found = false;
                 uint32_t mapped_session = 0, mapped_frame = 0;
                 unsigned metadata_map_retry_v204 = 0;
@@ -392,9 +416,11 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                                         sizeof(records[0]) : 0;
                         for (size_t i = 0; i < count; ++i) {
                             const auto* record = records[i];
-                            if (record[0] != 0x51484d31u)
+                            if (record[0] != 0x51484d31u ||
+                                    !belongs_to_backend(record[3]))
                                 continue;
-                            if (record[2] > newest_mapped_sensor_v206) {
+                            if (!newest_mapped_session_v210 ||
+                                    record[2] > newest_mapped_sensor_v206) {
                                 newest_mapped_sensor_v206 = record[2];
                                 newest_mapped_session_v210 = record[1];
                                 newest_mapped_android_v210 = record[3];
@@ -412,9 +438,11 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                                 read(fd, record, sizeof(record)) ==
                                         static_cast<ssize_t>(sizeof(record));
                                 ++i) {
-                            if (record[0] != 0x51484d31u)
+                            if (record[0] != 0x51484d31u ||
+                                    !belongs_to_backend(record[3]))
                                 continue;
-                            if (record[2] > newest_mapped_sensor_v206) {
+                            if (!newest_mapped_session_v210 ||
+                                    record[2] > newest_mapped_sensor_v206) {
                                 newest_mapped_sensor_v206 = record[2];
                                 newest_mapped_session_v210 = record[1];
                                 newest_mapped_android_v210 = record[3];
@@ -452,23 +480,7 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                 static uint32_t metadata_submitted_queue_session_v215 = 0;
                 static uint32_t metadata_submitted_queue_emitted_v215 = 0;
                 static uint32_t metadata_submitted_queue_sensor_v215 = 0;
-
-                QuarkHal3SubmittedRequest submission{};
-                uint32_t submitted_frame_v215 = 0;
-                bool have_submitted_frame_v215 = false;
-                const char* metadata_submitted_media_path_v218 =
-                        "/data/misc/media/quark-submitted-frame.bin";
-                const int submitted_fd_v218 = open(
-                        metadata_submitted_media_path_v218,
-                        O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-                if (submitted_fd_v218 >= 0) {
-                    const ssize_t bytes = pread(submitted_fd_v218, &submission,
-                                                sizeof(submission), 0);
-                    have_submitted_frame_v215 = bytes >=
-                            static_cast<ssize_t>(sizeof(submission.frame));
-                    submitted_frame_v215 = submission.frame;
-                    close(submitted_fd_v218);
-                }
+                static uint32_t metadata_submitted_queue_first_frame = 0;
 
                 if (have_submitted_frame_v215 &&
                         (submission.flags & QUARK_HAL3_SUBMITTED_STILL)) {
@@ -516,7 +528,8 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                                     mapped_session :
                                     newest_mapped_session_v210;
 
-                    if (sensor_restarted_v215 ||
+                    if (metadata_submitted_queue_first_frame != backend_first_frame ||
+                            sensor_restarted_v215 ||
                             (metadata_submitted_queue_started_v215 &&
                              available_session_v215 != 0 &&
                              available_session_v215 !=
@@ -524,7 +537,26 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                         metadata_submitted_queue_started_v215 = false;
                     }
 
+                    metadata_submitted_queue_first_frame = backend_first_frame;
                     if (!metadata_submitted_queue_started_v215) {
+                        // Reconfiguration retains Android frame numbering but resets
+                        // sensor SOF. Seed from the newest submitted request in this
+                        // backend when extrapolation would predict a future request.
+                        if (backend_first_frame && have_submitted_frame_v215 &&
+                                !(submission.flags & QUARK_HAL3_SUBMITTED_STILL) &&
+                                newest_mapped_session_v210 &&
+                                static_cast<int32_t>(sensor_frame - newest_mapped_sensor_v206) >= 0 &&
+                                sensor_frame - newest_mapped_sensor_v206 <= 4 &&
+                                static_cast<int32_t>(
+                                        submitted_frame_v215 - newest_mapped_android_v210) >= 0 &&
+                                (!found || static_cast<int32_t>(
+                                        submitted_frame_v215 - mapped_frame) < 0)) {
+                            mapped_session = newest_mapped_session_v210;
+                            mapped_frame = newest_mapped_android_v210;
+                            found = true;
+                            ALOGI("quark_hal3_switch_metadata first=%u sensor=%u mapped=%u",
+                                    backend_first_frame, sensor_frame, mapped_frame);
+                        }
                         if (found && have_submitted_frame_v215 &&
                                 static_cast<int32_t>(
                                         submitted_frame_v215 -

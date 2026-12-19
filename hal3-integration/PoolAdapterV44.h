@@ -64,6 +64,7 @@ struct Context {
     camera3_device_t* device=nullptr;
     camera3_device_t* backend=nullptr;
     bool facade=false,needs_settings=false;
+    uint32_t backend_first_frame=0;
     bool front_facing = false;
     quark_front_scope::Signal front_sensor_timing;
     bool drain_flush_enabled=false,flushing=false;
@@ -1177,6 +1178,8 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
     c->frames[r->frame_number]=frame;
     c->last_submission=std::chrono::steady_clock::now();
     if(c->drain_flush_enabled)c->metadata_pending.insert(r->frame_number);
+    if (c->needs_settings) c->backend_first_frame = r->frame_number;
+    const uint32_t backend_first_frame = c->backend_first_frame;
     ++c->processing;guard.unlock();
     {
         const char* submitted_path_v217 =
@@ -1185,7 +1188,8 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
                 submitted_path_v217,
                 O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
         if (submitted_fd_v217 >= 0) {
-            QuarkHal3SubmittedRequest submission{r->frame_number, 0};
+            QuarkHal3SubmittedRequest submission{
+                    r->frame_number, 0, backend_first_frame};
             for (const auto& buffer : buffers) {
                 const auto* stream = buffer.stream;
                 if (stream->format == HAL_PIXEL_FORMAT_BLOB &&
