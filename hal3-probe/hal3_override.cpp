@@ -494,9 +494,14 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                         close(fd);
                         if (bytes <= 0) continue;
                         for (size_t i = 0; i < static_cast<size_t>(bytes) / sizeof(records[0]); ++i) {
+                            // Allow the still's confirmed SOF to arrive one
+                            // metadata callback late. Keep the exact Android
+                            // request and the active QCamera session.
                             if (records[i][0] == 0x51484d31u &&
-                                    records[i][2] == sensor_frame &&
-                                    records[i][3] == submission.frame) {
+                                    sensor_frame - records[i][2] <= 1u &&
+                                    records[i][3] == submission.frame &&
+                                    (!newest_mapped_session_v210 ||
+                                     records[i][1] == newest_mapped_session_v210)) {
                                 mapped_session = records[i][1];
                                 mapped_frame = records[i][3];
                                 found = exact_metadata = true;
