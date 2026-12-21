@@ -78,6 +78,34 @@ inline camera_metadata_t* quark_static_metadata_v36(int id, const camera_metadat
         ALOGI("QuarkHAL3StaticV36: camera=%d invalid face limit suppressed; face detection OFF", id);
     }
     if(ok) ok=quark_modern_metadata_v47(id,source,result);
+    // The Quark rear IMX220 uses the LM3646 flash. The legacy metadata
+    // omits it, so Android cannot discover the flash or system torch.
+    if (ok && id == 0) {
+        const uint8_t available = ANDROID_FLASH_INFO_AVAILABLE_TRUE;
+        ok &= set(ANDROID_FLASH_INFO_AVAILABLE, &available, 1) == 0;
+        camera_metadata_ro_entry_t modes{}, request_keys{};
+        if (find_camera_metadata_ro_entry(result, ANDROID_CONTROL_AE_AVAILABLE_MODES,
+                &modes) != 0 || modes.type != TYPE_BYTE || !modes.count ||
+                find_camera_metadata_ro_entry(result, ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS,
+                &request_keys) != 0 || request_keys.type != TYPE_INT32 || !request_keys.count) {
+            ok = false;
+        } else {
+            std::vector<uint8_t> ae_modes(modes.data.u8, modes.data.u8 + modes.count);
+            std::vector<int32_t> requests(request_keys.data.i32,
+                    request_keys.data.i32 + request_keys.count);
+            for (const uint8_t mode : {static_cast<uint8_t>(ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH),
+                    static_cast<uint8_t>(ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH)}) {
+                if (std::find(ae_modes.begin(), ae_modes.end(), mode) == ae_modes.end())
+                    ae_modes.push_back(mode);
+            }
+            for (const int32_t key : {ANDROID_FLASH_MODE, ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER}) {
+                if (std::find(requests.begin(), requests.end(), key) == requests.end())
+                    requests.push_back(key);
+            }
+            ok &= set(ANDROID_CONTROL_AE_AVAILABLE_MODES, ae_modes.data(), ae_modes.size()) == 0;
+            ok &= set(ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, requests.data(), requests.size()) == 0;
+        }
+    }
     if(ok) ok=quark_optional_static_v55(id,result);
     if(ok) ok=quark_contract_static_v56(id,result);
     if(ok) ok=quark_stream_contract_v66(result);
