@@ -1,5 +1,6 @@
 #include "StillRequestMetadata.h"
 #include "FrontVideoScope.h"
+#include "PhotoCdsScope.h"
 #pragma once
 // Opt-in bridge prototype, still API 3.0. One configuration per open.
 // No provider enablement until reconfigure, flush and imported handles are audited.
@@ -67,6 +68,8 @@ struct Context {
     uint32_t backend_first_frame=0;
     bool front_facing = false;
     quark_front_scope::Signal front_sensor_timing;
+    quark_photo_cds::Signal photo_cds;
+    bool rear_photo_session = false;
     bool drain_flush_enabled=false,flushing=false;
     unsigned callbacks=0,cancel_callbacks=0,late_cancelled=0,drain_timeouts=0;
     std::thread::id flush_owner;
@@ -623,6 +626,8 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
         std::lock_guard<std::mutex> guard(c->lock);
         if(!c->frames.empty() || c->processing)return -EBUSY;
         c->configured=false;c->configuration_failed=true;
+        c->rear_photo_session = false;
+        c->photo_cds.reset();
     }
     if(replacing) {
         if(c->barrier)c->barrier();
@@ -996,6 +1001,15 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
             preview_jpeg->priv = nullptr;
         }
         c->video_snapshot = preview_jpeg ? preview_jpeg : video_snapshot;
+        // Video graphs can also include a BLOB for video snapshots.
+        c->rear_photo_session = c->facade && !c->front_facing &&
+                processed_streams > 0 && stall_streams == 1 &&
+                std::none_of(usage.begin(), usage.end(), [](uint32_t flags) {
+                    return (flags & GRALLOC_USAGE_HW_VIDEO_ENCODER) != 0;
+                });
+        if (c->rear_photo_session) c->photo_cds.acquire();
+        ALOGI("quark_photo_cds mode=%d active=%d",
+                c->rear_photo_session, c->photo_cds.active());
         c->configured = true;
     }
     if(c->configure_handoff)std::printf("configure_timing_v60 elapsed_ms=%.3f\n",
@@ -1176,6 +1190,8 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
     camera_metadata_t* remembered=c->facade && r->settings?clone_camera_metadata(r->settings):nullptr;
     if(c->facade && r->settings && !remembered) {rollback();return -ENOMEM;}
     c->frames[r->frame_number]=frame;
+    // On a fresh boot the daemon may create the request map during stream start.
+    if (c->rear_photo_session && !c->photo_cds.active()) c->photo_cds.acquire();
     c->last_submission=std::chrono::steady_clock::now();
     if(c->drain_flush_enabled)c->metadata_pending.insert(r->frame_number);
     if (c->needs_settings) c->backend_first_frame = r->frame_number;
@@ -1657,6 +1673,7 @@ inline int close_backend(camera3_device_t* d) {
     const quark_front_scope::Signal front_stop(c->front_facing, QUARK_FRONT_AXI_SCOPE);
     const int result=c->backend && c->backend->common.close?c->backend->common.close(&c->backend->common):0;
     c->front_sensor_timing.reset();
+    c->photo_cds.reset();
     c->backend=nullptr;c->native=nullptr;
     if(result==0) {finish_close_errors_v53(c);return_pending_after_teardown_v50(c);}
     return result;

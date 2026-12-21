@@ -22,6 +22,7 @@
 #include "AfLifetimeV64.h"
 #include "PipeReadyV66.h"
 #include "FrontVideoVfe.h"
+#include "../hal3-integration/PhotoCdsScope.h"
 #include "NativeLockForwardV76.h"
 #include "NativeLockRawV71.h"
 #include "NativeLockFieldsV72.h"
@@ -711,6 +712,14 @@ extern "C" void* cpp_module_get_divert_info(const uint32_t* identities, uint32_t
 // return 0 is its normal successful no-update path. No session fields are changed.
 extern "C" int iface_util_decide_cds_update(uintptr_t iface, uintptr_t id,
         uintptr_t argument2, uintptr_t stats) {
+    // A live VFE format change can strand preview buffers after a flash JPEG.
+    // Keep the initial chroma layout for rear photo graphs only.
+    const bool rear_photo = quark_photo_cds::held();
+    static std::atomic<bool> photo_was_active{false};
+    if (photo_was_active.exchange(rear_photo, std::memory_order_relaxed) != rear_photo) {
+        __android_log_print(ANDROID_LOG_INFO, tag, "quark_photo_cds suppress=%d", rear_photo);
+    }
+    if (rear_photo) return 0;
     const char* enabled = std::getenv("QUARK_HAL3_DISABLE_CDS_TEST");
     if (enabled && std::strcmp(enabled, "1") == 0) {
         static std::atomic<unsigned> calls{0};
