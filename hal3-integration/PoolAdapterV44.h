@@ -5,6 +5,7 @@
 // Opt-in bridge prototype, still API 3.0. One configuration per open.
 // No provider enablement until reconfigure, flush and imported handles are audited.
 #include "PoolCopyV44.h"
+#include "UhdVideoJpeg.h"
 #include "AdvertisedStreamV67.h"
 #include "NativeControlAuditV68.h"
 #include "RequestSettingsAuditV70.h"
@@ -23,6 +24,9 @@
 #include <vector>
 #include <poll.h>
 #include <fcntl.h>
+#include <dlfcn.h>
+#include <sys/system_properties.h>
+#include <cutils/trace.h>
 #include <unistd.h>
 #include <cerrno>
 #include <chrono>
@@ -37,6 +41,10 @@ struct Output {
     bool queued=false;
     android::sp<android::GraphicBuffer> imported;
     bool completed=false,error_notified=false;
+    camera3_stream_t* video_source = nullptr;
+    int jpeg_quality = 90;
+    int jpeg_orientation = 0;
+    camera3_stream_t* pool_stream() const { return video_source ? video_source : stream; }
 };
 struct Frame { uint32_t number=0; unsigned remaining=0; std::vector<Output> outputs; std::atomic<bool> request_failed{false}; std::chrono::steady_clock::time_point submitted,native_started{},native_returned{}; bool native_started_valid=false,native_returned_valid=false; unsigned result_callbacks=0,callbacks_during_native=0; };
 struct Job {
@@ -45,6 +53,8 @@ struct Job {
     int fence=-1;
     bool good=false;
     bool return_client_only=false;
+    bool source_released=false;
+    std::shared_ptr<quark_uhd_jpeg::Pixels> pixels;
 };
 struct Pool {
     camera3_stream_t* stream=nullptr;
@@ -68,6 +78,7 @@ struct Context {
     uint32_t backend_first_frame=0;
     bool front_facing = false;
     quark_front_scope::Signal front_sensor_timing;
+    quark_front_scope::Signal cpp_fhd_recording;
     quark_photo_cds::Signal photo_cds;
     bool rear_photo_session = false;
     bool drain_flush_enabled=false,flushing=false;
@@ -75,6 +86,10 @@ struct Context {
     std::thread::id flush_owner;
     std::vector<camera3_stream_t*> flush_streams;
     camera3_stream_t* video_snapshot = nullptr;
+    camera3_stream_t* uhd_snapshot_encoder = nullptr;
+    bool uhd_jpeg_in_flight = false;
+    std::thread uhd_jpeg_worker;
+    std::deque<std::pair<Pool*,Job>> uhd_jpeg_jobs;
     std::set<uint32_t> metadata_pending;
     std::set<uint32_t> request_errors;
     std::set<uint32_t> results_started;
@@ -188,12 +203,32 @@ inline void deliver(Context* c,Pool* pool,const Job& job,bool copy) {
     const bool fence_ready=copy?ready(job.fence):true;
     bool good=copy && job.good && !already_error && !job.frame->request_failed.load() && fence_ready;
     if(job.fence>=0) ::close(job.fence);
-    if(good && copy && c->import_clients && c->async_import)
+    if(good && copy && !output.video_source && c->import_clients && c->async_import)
         good=import_output_v46(c,pool,output,job.frame->number);
     const auto copy_begin=std::chrono::steady_clock::now();
+    if (good && output.video_source && !job.source_released) {
+        auto pixels = quark_uhd_jpeg::stage(pool->buffers[output.slot]->handle);
+        if (pixels) {
+            std::lock_guard<std::mutex> guard(c->lock);
+            if (!c->closing && !c->stopping && !job.frame->request_failed.load() &&
+                    !output.error_notified) {
+                Job staged{job.frame, job.output, -1, true, false, true, std::move(pixels)};
+                c->uhd_jpeg_jobs.emplace_back(pool, std::move(staged));
+                pool->busy[output.slot] = false;
+                ALOGI("quark_hal3_uhd_snapshot_staged frame=%u elapsed_ms=%.2f",
+                        job.frame->number,std::chrono::duration<double,std::milli>(
+                            std::chrono::steady_clock::now()-copy_begin).count());
+                c->wake.notify_all();
+                return;
+            }
+        }
+        // Report a buffer error through the ordinary delivery path.
+        good = false;
+    }
     if(good && copy) {
-        const auto source=pool->buffers[output.slot];
-        if(pool->stream->format==HAL_PIXEL_FORMAT_BLOB) {
+        const auto source = output.video_source ? android::sp<android::GraphicBuffer>{} :
+                pool->buffers[output.slot];
+        if(output.stream->format==HAL_PIXEL_FORMAT_BLOB) {
             const auto h=output.external;
             // The installed 32-bit gralloc layout is explicitly gated above.
             const unsigned capacity=static_cast<unsigned>(h->data[11]);
@@ -202,14 +237,22 @@ inline void deliver(Context* c,Pool* pool,const Job& job,bool copy) {
                 android::sp<android::GraphicBuffer> target=output.imported;
                 if(!target.get()) target=new android::GraphicBuffer(h,
                     android::GraphicBuffer::WRAP_HANDLE,capacity,1,HAL_PIXEL_FORMAT_BLOB,1,
-                    static_cast<uint64_t>(pool->stream->usage),capacity);
-                good=quark_copy_blob_v42(source,target);
+                    static_cast<uint64_t>(output.stream->usage),capacity);
+                if (output.video_source) {
+                    good=job.pixels && target->initCheck()==0 &&
+                            quark_uhd_jpeg::copy(*job.pixels,target->handle,capacity,
+                                    output.jpeg_quality,output.jpeg_orientation);
+                    ALOGI("quark_hal3_uhd_snapshot_result frame=%u good=%d",
+                            job.frame->number,good);
+                } else {
+                    good=quark_copy_blob_v42(source,target);
+                }
             }
         } else good=quark_copy_yuv_v40(source->handle,
                     output.imported.get()?output.imported->handle:output.external,
                     pool->stream->width,pool->stream->height,job.frame->number);
     } else good=false;
-    if(copy && job.good) {
+    if(copy && job.good && !output.video_source) {
         pool->copy_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-copy_begin).count();
         ++pool->copies;
     }
@@ -241,7 +284,8 @@ inline void deliver(Context* c,Pool* pool,const Job& job,bool copy) {
     {
         std::lock_guard<std::mutex> guard(c->lock);
         const bool busy_before_v202=pool->busy[output.slot];
-        if(!job.return_client_only)pool->busy[output.slot]=!fence_ready;
+        if(!job.return_client_only && !job.source_released)pool->busy[output.slot]=!fence_ready;
+        if(output.video_source)c->uhd_jpeg_in_flight=false;
         output.completed=true;
         if(job.frame->number <= 64)
             ALOGI("pool_bridge_v203 release frame=%u slot=%u busy_before=%d busy_after=%d fence_ready=%d remaining_before=%u",
@@ -278,7 +322,7 @@ inline bool take_idle_tail(Context* c,Pool* p,Job& job) {
         const auto& frame=entry.second;
         for(unsigned i=0;i<frame->outputs.size();++i) {
             auto& out=frame->outputs[i];
-            if(out.stream!=p->stream || out.queued || out.completed)continue;
+            if(out.pool_stream()!=p->stream || out.queued || out.completed)continue;
             out.queued=true;
             p->quarantined.emplace(out.slot,entry.first);
             job={frame,i,-1,false,true};
@@ -287,6 +331,19 @@ inline bool take_idle_tail(Context* c,Pool* p,Job& job) {
         }
     }
     return false;
+}
+
+inline void uhd_jpeg_work(Context* c) {
+    for (;;) {
+        std::unique_lock<std::mutex> guard(c->lock);
+        c->wake.wait(guard,[&]{return c->stopping || !c->uhd_jpeg_jobs.empty();});
+        if (c->uhd_jpeg_jobs.empty()) return;
+        auto pending = std::move(c->uhd_jpeg_jobs.front());
+        c->uhd_jpeg_jobs.pop_front();
+        const bool copy = !c->closing && !c->stopping;
+        guard.unlock();
+        deliver(c,pending.first,pending.second,copy);
+    }
 }
 
 inline void worker(Context* c,Pool* p) {
@@ -467,7 +524,7 @@ inline void result_callback(const camera3_callback_ops_t* callback,const camera3
         bool matched=false;
         for(unsigned n=0;n<held->outputs.size();++n) {
             auto& out=held->outputs[n];
-            if(out.stream!=p->stream || p->handles[out.slot]!=*buffer.buffer || out.queued) continue;
+            if(out.pool_stream()!=p->stream || p->handles[out.slot]!=*buffer.buffer || out.queued) continue;
             matched=true;
             out.queued=true;
             if(result->frame_number <= 64)
@@ -487,7 +544,7 @@ inline void result_callback(const camera3_callback_ops_t* callback,const camera3
             unsigned handle_matches_v202=0;
             for(const auto& out:held->outputs) {
                 if(out.queued)++queued_v202;
-                if(out.stream==p->stream &&
+                if(out.pool_stream()==p->stream &&
                         p->handles[out.slot]==*buffer.buffer)
                     ++handle_matches_v202;
             }
@@ -527,7 +584,19 @@ inline void notify_callback(const camera3_callback_ops_t* callback,const camera3
         std::lock_guard<std::mutex> guard(c->lock);
         Pool* p=c->backend_pool_v61(message->message.error.error_stream);
         if(!p)return; // Never expose an unknown vendor stream to the client.
-        translated=*message;translated.message.error.error_stream=p->stream;message=&translated;
+
+        translated=*message;
+        translated.message.error.error_stream=p->stream;
+        const auto frame=c->frames.find(message->message.error.frame_number);
+        if (frame!=c->frames.end()) {
+            for (const auto& out:frame->second->outputs) {
+                if (out.pool_stream()==p->stream) {
+                    translated.message.error.error_stream=out.stream;
+                    break;
+                }
+            }
+        }
+        message=&translated;
     } else if(message && message->type==CAMERA3_MSG_ERROR) {
         translated=*message;translated.message.error.error_stream=nullptr;message=&translated;
     }
@@ -619,6 +688,10 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
             return -EINVAL;
         }
     }
+    {
+        std::lock_guard<std::mutex> guard(c->lock);
+        c->cpp_fhd_recording.reset();
+    }
     const bool replacing=c->configured || !c->pools.empty();
     const quark_front_scope::Signal front_stop(c->front_facing && replacing,
                                              QUARK_FRONT_AXI_SCOPE);
@@ -634,6 +707,7 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
         {std::lock_guard<std::mutex> guard(c->lock);c->stopping=true;c->configured=false;}
         c->wake.notify_all();
         for(auto& pool:c->pools)if(pool->worker.joinable())pool->worker.join();
+        if(c->uhd_jpeg_worker.joinable())c->uhd_jpeg_worker.join();
     }
     if(replacing && c->facade) {
         // The public device stays stable. Fully close the legacy device rather
@@ -781,6 +855,34 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
             ALOGI("quark_hal3_rear_video_recording_snapshot_held");
         }
     }
+
+    camera3_stream_t* uhd_snapshot_encoder = nullptr;
+    if (!video_snapshot && c->facade && !c->front_facing && configuration->num_streams == 3) {
+        camera3_stream_t* jpeg = nullptr;
+        camera3_stream_t* encoder = nullptr;
+        bool preview = false;
+        for (unsigned i = 0; i < configuration->num_streams; ++i) {
+            auto* stream = configuration->streams[i];
+            if (stream->stream_type != CAMERA3_STREAM_OUTPUT) continue;
+            const bool uhd = stream->width == quark_uhd_jpeg::kWidth &&
+                    stream->height == quark_uhd_jpeg::kHeight;
+            if (uhd && stream->format == HAL_PIXEL_FORMAT_BLOB && stream->data_space == 0x101) {
+                jpeg = stream;
+            } else if (stream->format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED) {
+                if (uhd && (usage[i] & GRALLOC_USAGE_HW_VIDEO_ENCODER))
+                    encoder = stream;
+                if (stream->width == 1920 && stream->height == 1080 &&
+                        (usage[i] & GRALLOC_USAGE_HW_TEXTURE) &&
+                        !(usage[i] & GRALLOC_USAGE_HW_VIDEO_ENCODER))
+                    preview = true;
+            }
+        }
+        if (jpeg && encoder && preview) {
+            video_snapshot = jpeg;
+            uhd_snapshot_encoder = encoder;
+            ALOGI("quark_hal3_uhd_snapshot_reserved");
+        }
+    }
     bool video_pair = configuration->num_streams == 2 || video_snapshot;
     bool has_encoder = false;
     for (unsigned i = 0; i < configuration->num_streams; ++i) {
@@ -872,6 +974,7 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
         if(omitted_native_stream[i]) {
             s->max_buffers=1;
             if (s == video_snapshot) {
+                if (uhd_snapshot_encoder) s->usage |= GRALLOC_USAGE_SW_WRITE_OFTEN;
                 s->usage |= usage[i] | GRALLOC_USAGE_HW_CAMERA_WRITE;
                 continue;
             }
@@ -991,6 +1094,7 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
     {std::lock_guard<std::mutex> guard(c->lock);c->stopping=false;c->flushed=false;c->configuration_failed=false;}
     ++c->configurations;
     for(auto& p:c->pools) p->worker=std::thread(worker,c,p.get());
+    if(uhd_snapshot_encoder)c->uhd_jpeg_worker=std::thread(uhd_jpeg_work,c);
     if(c->resume)c->resume();
     c->front_sensor_timing.swap(new_front_sensor_timing);
     {
@@ -1001,6 +1105,7 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
             preview_jpeg->priv = nullptr;
         }
         c->video_snapshot = preview_jpeg ? preview_jpeg : video_snapshot;
+        c->uhd_snapshot_encoder = uhd_snapshot_encoder;
         // Video graphs can also include a BLOB for video snapshots.
         c->rear_photo_session = c->facade && !c->front_facing &&
                 processed_streams > 0 && stall_streams == 1 &&
@@ -1092,6 +1197,14 @@ inline int cancel_request(Context* c, camera3_capture_request_t* r,
     return 0;
 }
 inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
+    using PublishFhdSubmission = void (*)(uint32_t, uint32_t, uint32_t);
+    static const auto publish_fhd = []() -> PublishFhdSubmission {
+        char value[PROP_VALUE_MAX] = {};
+        if (__system_property_get("debug.quark.hal3.fhdsubmit", value) != 1 ||
+                value[0] != '1') return nullptr;
+        return reinterpret_cast<PublishFhdSubmission>(
+                dlsym(RTLD_DEFAULT, "quark_hal3_publish_fhd_submission"));
+    }();
     // v221: Android frame numbers restart at zero for every new camera
     // session. Discard the previous session's correlation value before the
     // first v218 write, and create the state file if it is missing.
@@ -1122,7 +1235,11 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
     if(c->drain_flush_enabled && c->flushing)return cancel_request(c,r,guard);
     if(!c->configured || c->closing || c->flushed || c->frames.count(r->frame_number)) return -EINVAL;
     if(c->facade && c->needs_settings && !r->settings && !c->last_settings)return -EINVAL;
-    if (c->video_snapshot) {
+    const bool uhd_snapshot = c->uhd_snapshot_encoder &&
+            r->num_output_buffers == 1 && r->output_buffers[0].stream == c->video_snapshot;
+    if (uhd_snapshot && (c->needs_settings || !c->last_settings || c->uhd_jpeg_in_flight))
+        return cancel_request(c, r, guard, true);
+    if (c->video_snapshot && !uhd_snapshot) {
         for (unsigned i = 0; i < r->num_output_buffers; ++i) {
             if (r->output_buffers[i].stream == c->video_snapshot) {
                 ALOGI("quark_hal3_video_snapshot_rejected frame=%u", r->frame_number);
@@ -1130,9 +1247,10 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
             }
         }
     }
-    auto rollback=[&]{for(auto& out:frame->outputs) c->pool(out.stream)->busy[out.slot]=false;};
+    auto rollback=[&]{for(auto& out:frame->outputs) c->pool(out.pool_stream())->busy[out.slot]=false;};
     for(unsigned i=0;i<r->num_output_buffers;++i) {
-        const auto& b=r->output_buffers[i];Pool* p=c->pool(b.stream);
+        const auto& b=r->output_buffers[i];
+        Pool* p=c->pool(uhd_snapshot ? c->uhd_snapshot_encoder : b.stream);
         if(!p || !b.buffer || !known_handle(*b.buffer) || b.status!=CAMERA3_BUFFER_STATUS_OK) {rollback();return -EINVAL;}
         if(b.stream->format!=HAL_PIXEL_FORMAT_BLOB &&
             (static_cast<unsigned>((*b.buffer)->data[11])<b.stream->width ||
@@ -1157,7 +1275,7 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
         }
         if(!ready(b.acquire_fence)) {rollback();return -ETIMEDOUT;}
         android::sp<android::GraphicBuffer> imported;
-        if(c->import_clients && !c->async_import) {
+        if(uhd_snapshot || (c->import_clients && !c->async_import)) {
             const auto handle=*b.buffer;
             const bool blob=b.stream->format==HAL_PIXEL_FORMAT_BLOB;
             const unsigned width=blob?static_cast<unsigned>(handle->data[11]):b.stream->width;
@@ -1176,7 +1294,19 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
             }
             ++c->imported_count;
         }
-        p->busy[slot]=true;frame->outputs.push_back({b.stream,*b.buffer,slot,false,imported});
+        Output out{b.stream,*b.buffer,slot,false,imported};
+        if (uhd_snapshot) {
+            out.video_source = p->stream;
+            camera_metadata_ro_entry_t field{};
+            if (r->settings && find_camera_metadata_ro_entry(r->settings,
+                        ANDROID_JPEG_QUALITY,&field)==0 && field.count)
+                out.jpeg_quality=std::max(1,std::min(100,static_cast<int>(field.data.u8[0])));
+            if (r->settings && find_camera_metadata_ro_entry(r->settings,
+                        ANDROID_JPEG_ORIENTATION,&field)==0 && field.count)
+                out.jpeg_orientation=field.data.i32[0];
+        }
+        p->busy[slot]=true;
+        frame->outputs.push_back(std::move(out));
         camera3_stream_buffer_t internal=b;internal.stream=p->backend_stream?p->backend_stream:p->stream;internal.buffer=&p->handles[slot];internal.acquire_fence=-1;internal.release_fence=-1;
         buffers.push_back(internal);if(b.acquire_fence>=0) acquire_fences.push_back(b.acquire_fence);
     }
@@ -1187,44 +1317,88 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
         std::printf("multi_request_v66 frame=%u outputs=%zu jpeg_last=%d\n",r->frame_number,buffers.size(),
             !buffers.empty() && buffers.back().stream->format==HAL_PIXEL_FORMAT_BLOB);
     }
-    camera_metadata_t* remembered=c->facade && r->settings?clone_camera_metadata(r->settings):nullptr;
-    if(c->facade && r->settings && !remembered) {rollback();return -ENOMEM;}
+    camera_metadata_t* remembered=c->facade && r->settings && !uhd_snapshot?
+            clone_camera_metadata(r->settings):nullptr;
+    if(c->facade && r->settings && !uhd_snapshot && !remembered) {rollback();return -ENOMEM;}
+    std::unique_ptr<camera_metadata_t, decltype(&free_camera_metadata)> snapshot_settings(
+            uhd_snapshot ? clone_camera_metadata(c->last_settings) : nullptr,
+            free_camera_metadata);
+    if (uhd_snapshot && !snapshot_settings) {
+        rollback();
+        return -ENOMEM;
+    }
+    if (uhd_snapshot) c->uhd_jpeg_in_flight=true;
     c->frames[r->frame_number]=frame;
     // On a fresh boot the daemon may create the request map during stream start.
     if (c->rear_photo_session && !c->photo_cds.active()) c->photo_cds.acquire();
+    // Scope the CPP vote to Full HD encoder requests on either camera.
+    bool fhd_recording = false;
+    bool other_capture = false;
+    if (c->facade && !r->input_buffer) {
+        for (unsigned i = 0; i < r->num_output_buffers; ++i) {
+            const auto* stream = r->output_buffers[i].stream;
+            const bool encoder = stream->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER;
+            const bool full_hd = stream->width == 1920 && stream->height == 1080;
+            fhd_recording |= encoder && full_hd;
+            other_capture |= stream->format == HAL_PIXEL_FORMAT_BLOB || (encoder && !full_hd);
+        }
+    }
+    if (fhd_recording && !other_capture) {
+        if (!c->cpp_fhd_recording.active()) {
+            const char* path = std::getenv("QUARK_HAL3_REQUEST_MAP_PATH");
+            quark_front_scope::Signal scope(path && *path, path);
+            if (scope.active()) {
+                ALOGI("quark_cpp_fhd_recording active front=%d", c->front_facing);
+            }
+            c->cpp_fhd_recording.swap(scope);
+        }
+    } else {
+        c->cpp_fhd_recording.reset();
+    }
     c->last_submission=std::chrono::steady_clock::now();
     if(c->drain_flush_enabled)c->metadata_pending.insert(r->frame_number);
     if (c->needs_settings) c->backend_first_frame = r->frame_number;
     const uint32_t backend_first_frame = c->backend_first_frame;
     ++c->processing;guard.unlock();
     {
-        const char* submitted_path_v217 =
-                "/data/misc/media/quark-submitted-frame.bin";
-        const int submitted_fd_v217 = open(
-                submitted_path_v217,
-                O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
-        if (submitted_fd_v217 >= 0) {
-            QuarkHal3SubmittedRequest submission{
-                    r->frame_number, 0, backend_first_frame};
-            for (const auto& buffer : buffers) {
-                const auto* stream = buffer.stream;
-                if (stream->format == HAL_PIXEL_FORMAT_BLOB &&
+        QuarkHal3SubmittedRequest submission{
+                r->frame_number, 0, backend_first_frame};
+        for (const auto& buffer : buffers) {
+            const auto* stream = buffer.stream;
+            if (stream->format == HAL_PIXEL_FORMAT_BLOB &&
                     stream->width == 5248 && stream->height == 3936)
-                    submission.flags |= QUARK_HAL3_SUBMITTED_STILL;
+                submission.flags |= QUARK_HAL3_SUBMITTED_STILL;
+            if (!c->front_facing && (stream->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER)) {
+                if (stream->width == 1920 && stream->height == 1080)
+                    submission.flags |= QUARK_HAL3_SUBMITTED_REAR_FHD_VIDEO;
+                else if (stream->width == 1280 && stream->height == 720)
+                    submission.flags |= QUARK_HAL3_SUBMITTED_REAR_HD_VIDEO;
             }
-            const ssize_t submitted_bytes_v217 = pwrite(
-                    submitted_fd_v217, &submission, sizeof(submission), 0);
-            close(submitted_fd_v217);
-            ALOGI("submitted_frame_media_path_v218 frame=%u bytes=%zd "
-                    "outputs=%u settings=%d",
-                    submission.frame,
-                    submitted_bytes_v217,
-                    r->num_output_buffers,
-                    r->settings != nullptr);
+        }
+        static const bool short_video_wait = [] {
+            char value[PROP_VALUE_MAX] = {};
+            return __system_property_get("debug.quark.hal3.video_deadline", value) == 1 &&
+                    value[0] == '1';
+        }();
+        const uint32_t direct_formats = short_video_wait ? QUARK_HAL3_SUBMITTED_REAR_VIDEO :
+                QUARK_HAL3_SUBMITTED_REAR_FHD_VIDEO;
+        const bool direct = publish_fhd && (submission.flags & direct_formats) &&
+                !(submission.flags & QUARK_HAL3_SUBMITTED_STILL);
+        if (direct) {
+            publish_fhd(submission.frame, submission.flags, backend_first_frame);
         } else {
-            ALOGE("submitted_frame_media_path_v218 open_failed "
-                    "frame=%u errno=%d",
-                    r->frame_number, errno);
+            const char* path = "/data/misc/media/quark-submitted-frame.bin";
+            const int fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+            if (fd >= 0) {
+                const ssize_t bytes = pwrite(fd, &submission, sizeof(submission), 0);
+                close(fd);
+                ALOGI("submitted_frame_media_path_v218 frame=%u bytes=%zd outputs=%u settings=%d",
+                        submission.frame, bytes, r->num_output_buffers, r->settings != nullptr);
+            } else {
+                ALOGE("submitted_frame_media_path_v218 open_failed frame=%u errno=%d",
+                        r->frame_number, errno);
+            }
+            if (publish_fhd) publish_fhd(0, 0, 0);
         }
     }
     camera3_capture_request_t native{};native.frame_number=r->frame_number;
@@ -1238,6 +1412,10 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
         if(settings_reuse_trace.fetch_add(1)<16)
             ALOGI("frame_settings_v150 reused_cached_settings frame=%u metadata=%p",
                 r->frame_number,native.settings);
+    }
+    if (uhd_snapshot) {
+        native.settings = snapshot_settings.get();
+        ALOGI("quark_hal3_uhd_snapshot_from_video frame=%u",r->frame_number);
     }
     native.num_output_buffers=buffers.size();native.output_buffers=buffers.data();
     const char* request_source=r->settings?"explicit":"absent";
@@ -1420,7 +1598,9 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
             }
         }
     }
+    atrace_begin(ATRACE_TAG_CAMERA, "QuarkHAL3 native capture request");
     const int rc=c->native->process_capture_request(c->backend,&native);
+    atrace_end(ATRACE_TAG_CAMERA);
     if (front_jpeg_settings) {
         native.settings = settings_before_front_jpeg;
         free_camera_metadata(front_jpeg_settings);
@@ -1462,7 +1642,11 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
     if(request_trace<48)ALOGI(
         "frame_flow_v104 return frame=%u rc=%d\n",r->frame_number,rc);
     guard.lock();--c->processing;
-    if(rc) {rollback();c->frames.erase(r->frame_number);c->metadata_pending.erase(r->frame_number);}
+    if (rc && uhd_snapshot) c->uhd_jpeg_in_flight=false;
+    if(rc) {
+        c->cpp_fhd_recording.reset();
+        rollback();c->frames.erase(r->frame_number);c->metadata_pending.erase(r->frame_number);
+    }
     else if(c->facade) {
         c->needs_settings=false;
         if(remembered) {
@@ -1519,6 +1703,10 @@ inline int drain_flush_v52(const camera3_device_t* d,Context* c) {
 }
 inline int flush(const camera3_device_t* d) {
     auto* c=context(d);if(!c || !c->native || !c->backend)return -ENODEV;
+    {
+        std::lock_guard<std::mutex> guard(c->lock);
+        c->cpp_fhd_recording.reset();
+    }
     const quark_front_scope::Signal front_stop(c->front_facing, QUARK_FRONT_AXI_SCOPE);
     if(c->facade && c->drain_flush_enabled)return drain_flush_v52(d,c);
     if(c->facade) {
@@ -1629,7 +1817,7 @@ inline unsigned return_pending_after_teardown_v50(Context* c) {
     }
     unsigned returned=0;
     for(const auto& job:pending) {
-        Pool* pool=c->pool(job.frame->outputs[job.output].stream);
+        Pool* pool=c->pool(job.frame->outputs[job.output].pool_stream());
         if(!pool)continue;
         deliver(c,pool,job,false);++returned;
     }
@@ -1680,8 +1868,10 @@ inline int close_backend(camera3_device_t* d) {
 }
 inline void before_close(camera3_device_t* d) {
     auto* c=context(d);if(!c)return;
-    {std::lock_guard<std::mutex> guard(c->lock);c->closing=true;c->stopping=true;}
+    {std::lock_guard<std::mutex> guard(c->lock);
+        c->closing=true;c->stopping=true;c->cpp_fhd_recording.reset();}
     c->wake.notify_all();for(auto& p:c->pools)if(p->worker.joinable())p->worker.join();
+    if(c->uhd_jpeg_worker.joinable())c->uhd_jpeg_worker.join();
     if(!c->facade)d->ops=c->native;
 }
 inline void after_close() {

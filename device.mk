@@ -458,3 +458,7 @@ PRODUCT_COPY_FILES += device/motorola/quark/ims-registrar/quark-ims-registrar.rc
 PRODUCT_COPY_FILES += $(LOCAL_PATH)/permissions/privapp-permissions-quark-ims.xml:system/etc/permissions/privapp-permissions-quark-ims.xml
 
 PRODUCT_COPY_FILES += device/motorola/quark/permissions/quark-ipsec-tunnels.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/quark-ipsec-tunnels.xml
+
+# Publish Full HD submissions directly to the metadata bridge.
+PRODUCT_SYSTEM_DEFAULT_PROPERTIES += debug.quark.hal3.fhdsubmit=1
+PRODUCT_SYSTEM_DEFAULT_PROPERTIES += debug.quark.hal3.video_deadline=0

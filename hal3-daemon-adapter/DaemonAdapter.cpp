@@ -22,6 +22,7 @@
 #include "AfLifetimeV64.h"
 #include "PipeReadyV66.h"
 #include "FrontVideoVfe.h"
+#include "CppFhdClock.h"
 #include "../hal3-integration/PhotoCdsScope.h"
 #include "NativeLockForwardV76.h"
 #include "NativeLockRawV71.h"
@@ -51,6 +52,13 @@ uint32_t word(const void* pointer, unsigned offset) {
 }
 
 
+namespace {
+void report_cpp_fhd_clock(bool enabled, int result) {
+    __android_log_print(result == 0 ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, tag,
+            "quark_cpp_fhd_clock nominal=%d rc=%d", enabled, result);
+}
+}
+
 // Temporary VFE dequeue diagnostic.
 extern "C" int ioctl(int fd, int request, ...) {
     va_list arguments;
@@ -65,7 +73,9 @@ extern "C" int ioctl(int fd, int request, ...) {
         return -1;
     }
 
-    const int result = quark_front_vfe::ioctl(real, fd, request, argument);
+    const int result = quark_cpp_fhd::handles(static_cast<uint32_t>(request))
+            ? quark_cpp_fhd::ioctl(real, fd, request, argument, report_cpp_fhd_clock)
+            : quark_front_vfe::ioctl(real, fd, request, argument);
     const int saved_errno = errno;
     quark_sensor_audit::observe(fd, request, argument, result);
     static std::atomic<unsigned> enqueue_trace_v186{0};

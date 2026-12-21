@@ -5,6 +5,8 @@
 #include <camera/CameraMetadata.h>
 #include <hardware/camera3.h>
 #include <log/log.h>
+#include <cutils/trace.h>
+#include <sys/system_properties.h>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +21,20 @@
 #include <utility>
 
 namespace {
+// The daemon appends fixed-width records. Keep reads bounded while following
+// the newest complete entries, including after long-running preview.
+off_t request_map_tail_offset(int fd, size_t record_size, size_t capacity) {
+    struct stat info {};
+    if (fstat(fd, &info) != 0 || info.st_size <= 0) return 0;
+    const off_t stride = static_cast<off_t>(record_size);
+    const off_t length = info.st_size - info.st_size % stride;
+    const off_t span = static_cast<off_t>(capacity);
+    const off_t offset = length > span ? length - span : 0;
+    static std::atomic<bool> logged{false};
+    if (offset && !logged.exchange(true, std::memory_order_relaxed))
+        ALOGD("quark_hal3_request_map_tail enabled");
+    return offset;
+}
 template <typename Function>
 Function resolve(const char* name) {
     auto function = reinterpret_cast<Function>(dlsym(RTLD_NEXT, name));
@@ -279,16 +295,40 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface20handleBufferWithLockEP21
 
 namespace {
 std::mutex metadata_observer_lifecycle;
+// Held by metadata_observer_lifecycle through the synchronous vendor handler.
+std::unique_ptr<unsigned char, decltype(&std::free)> rear_fhd_packet(nullptr, &std::free);
+size_t rear_fhd_packet_capacity = 0;
 bool metadata_observer_closing = false;
+std::mutex fhd_submission_lock;
+QuarkHal3SubmittedRequest fhd_submission{};
+
+bool read_fhd_submission(QuarkHal3SubmittedRequest& submitted) {
+    std::lock_guard<std::mutex> guard(fhd_submission_lock);
+    if (!(fhd_submission.flags & QUARK_HAL3_SUBMITTED_REAR_VIDEO))
+        return false;
+    submitted = fhd_submission;
+    return true;
 }
+}
+
+extern "C" void quark_hal3_publish_fhd_submission(
+        uint32_t frame, uint32_t flags, uint32_t first_frame) {
+    std::lock_guard<std::mutex> guard(fhd_submission_lock);
+    fhd_submission = {frame, flags, first_frame};
+}
+
 extern "C" void quark_hal3_prepare_camera_open() {
     std::lock_guard<std::mutex> guard(metadata_observer_lifecycle);
+    quark_hal3_publish_fhd_submission(0, 0, 0);
     metadata_observer_closing = false;
     std::fputs("HAL3 metadata observer: ready for camera open\n", stderr);
 }
 extern "C" void quark_hal3_prepare_camera_close() {
     std::lock_guard<std::mutex> guard(metadata_observer_lifecycle);
     metadata_observer_closing = true;
+    quark_hal3_publish_fhd_submission(0, 0, 0);
+    rear_fhd_packet.reset();
+    rear_fhd_packet_capacity = 0;
     std::fputs("HAL3 metadata observer: disabled before camera close\n", stderr);
 }
 
@@ -309,6 +349,7 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
         if(handler_trace_sequence<32)ALOGI("hal3_vendor_handler_v106 metadata exit closing=1");
         return;
     }
+    atrace_begin(ATRACE_TAG_CAMERA, "QuarkHAL3 prepare metadata");
     // Keep private packet/descriptor copies alive through the synchronous handler.
     // The original super-buffer node is consumed by the vendor handler.
     std::unique_ptr<unsigned char, decltype(&std::free)> packet_copy(nullptr, &std::free);
@@ -361,21 +402,23 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
             std::memcpy(&sensor_frame, descriptor + 0x14, sizeof(sensor_frame));
             if (const char* path = std::getenv("QUARK_HAL3_REQUEST_MAP_PATH")) {
                 QuarkHal3SubmittedRequest submission{};
-                uint32_t submitted_frame_v215 = 0;
-                bool have_submitted_frame_v215 = false;
-                const char* metadata_submitted_media_path_v218 =
-                        "/data/misc/media/quark-submitted-frame.bin";
-                const int submitted_fd_v218 = open(
-                        metadata_submitted_media_path_v218,
-                        O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-                if (submitted_fd_v218 >= 0) {
-                    const ssize_t bytes = pread(submitted_fd_v218, &submission,
-                                                sizeof(submission), 0);
-                    have_submitted_frame_v215 = bytes >=
-                            static_cast<ssize_t>(sizeof(submission.frame));
-                    submitted_frame_v215 = submission.frame;
-                    close(submitted_fd_v218);
+                const bool fhd_direct = read_fhd_submission(submission);
+                bool have_submitted_frame_v215 = fhd_direct;
+                if (fhd_direct) {
+                    static std::atomic<bool> reported{false};
+                    if (!reported.exchange(true, std::memory_order_relaxed))
+                        ALOGI("quark_hal3_fhd_submission_in_memory active");
+                } else {
+                    const char* path = "/data/misc/media/quark-submitted-frame.bin";
+                    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+                    if (fd >= 0) {
+                        const ssize_t bytes = pread(fd, &submission, sizeof(submission), 0);
+                        have_submitted_frame_v215 = bytes >=
+                                static_cast<ssize_t>(sizeof(submission.frame));
+                        close(fd);
+                    }
                 }
+                uint32_t submitted_frame_v215 = submission.frame;
 
                 const uint32_t backend_first_frame =
                         have_submitted_frame_v215 ? submission.backend_first_frame : 0;
@@ -390,11 +433,35 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                 uint32_t newest_mapped_sensor_v206 = 0;
                 uint32_t newest_mapped_session_v210 = 0;
                 uint32_t newest_mapped_android_v210 = 0;
+                const bool rear_fhd_video = have_submitted_frame_v215 &&
+                        (submission.flags & QUARK_HAL3_SUBMITTED_REAR_FHD_VIDEO) &&
+                        !(submission.flags & QUARK_HAL3_SUBMITTED_STILL);
+                static const bool short_video_wait = [] {
+                    char value[PROP_VALUE_MAX] = {};
+                    return __system_property_get("debug.quark.hal3.video_deadline", value) == 1 &&
+                            value[0] == '1';
+                }();
+                const bool fast_video = short_video_wait && have_submitted_frame_v215 &&
+                        (submission.flags & QUARK_HAL3_SUBMITTED_REAR_VIDEO) &&
+                        !(submission.flags & QUARK_HAL3_SUBMITTED_STILL);
+                const unsigned map_attempts = fast_video ? 2u : (rear_fhd_video ? 3u : 16u);
+                if (fast_video) {
+                    static std::atomic<unsigned> reported_formats{0};
+                    const unsigned format = submission.flags & QUARK_HAL3_SUBMITTED_REAR_VIDEO;
+                    if (!(reported_formats.fetch_or(format, std::memory_order_relaxed) & format))
+                        ALOGI("quark_hal3_video_metadata_short_wait mode=%s attempts=2",
+                                rear_fhd_video ? "1080p" : "720p");
+                }
+                if (rear_fhd_video && !fast_video) {
+                    static std::atomic<bool> reported{false};
+                    if (!reported.exchange(true, std::memory_order_relaxed))
+                        ALOGI("quark_hal3_rear_fhd_metadata_wait attempts=3");
+                }
                 // Do not stall the metadata callback for every sensor SOF
                 // that has no corresponding Android capture request.
                 // Allow the matching Android request to enter the vendor
                 // queue before synthesizing metadata for the next sensor SOF.
-                for (; metadata_map_retry_v204 < 16 && !found &&
+                for (; metadata_map_retry_v204 < map_attempts && !found &&
                         newest_mapped_sensor_v206 < sensor_frame;
                         ++metadata_map_retry_v204) {
                     if (metadata_map_retry_v204)
@@ -410,7 +477,8 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                     if (batch && std::strcmp(batch, "1") == 0) {
                         uint32_t records[1024][4];
                         const ssize_t bytes =
-                                pread(fd, records, sizeof(records), 0);
+                                pread(fd, records, sizeof(records),
+                                      request_map_tail_offset(fd, sizeof(records[0]), sizeof(records)));
                         const size_t count = bytes > 0 ?
                                 static_cast<size_t>(bytes) /
                                         sizeof(records[0]) : 0;
@@ -433,11 +501,11 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                         }
                     } else {
                         uint32_t record[4];
-                        for (unsigned i = 0;
-                                i < 1024 &&
-                                read(fd, record, sizeof(record)) ==
+                        off_t offset = request_map_tail_offset(fd, sizeof(record), 1024 * sizeof(record));
+                        for (unsigned i = 0; i < 1024 &&
+                                pread(fd, record, sizeof(record), offset) ==
                                         static_cast<ssize_t>(sizeof(record));
-                                ++i) {
+                                ++i, offset += sizeof(record)) {
                             if (record[0] != 0x51484d31u ||
                                     !belongs_to_backend(record[3]))
                                 continue;
@@ -490,7 +558,8 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                         const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
                         if (fd < 0) continue;
                         uint32_t records[1024][4];
-                        const ssize_t bytes = pread(fd, records, sizeof(records), 0);
+                        const ssize_t bytes = pread(fd, records, sizeof(records),
+                                      request_map_tail_offset(fd, sizeof(records[0]), sizeof(records)));
                         close(fd);
                         if (bytes <= 0) continue;
                         for (size_t i = 0; i < static_cast<size_t>(bytes) / sizeof(records[0]); ++i) {
@@ -613,11 +682,27 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                     std::memcpy(&packet_length, descriptor + 0x204, sizeof(packet_length));
                     constexpr unsigned packet_stride = 0x36b8;
                     if (packet_length >= 94u * packet_stride + 1 && packet_length <= 8u * 1024 * 1024) {
-                        packet_copy.reset(static_cast<unsigned char*>(std::malloc(packet_length)));
+                        unsigned char* packet_storage = nullptr;
+                        if (rear_fhd_video) {
+                            if (rear_fhd_packet_capacity < packet_length) {
+                                auto* replacement = static_cast<unsigned char*>(
+                                        std::malloc(packet_length));
+                                if (replacement) {
+                                    rear_fhd_packet.reset(replacement);
+                                    rear_fhd_packet_capacity = packet_length;
+                                }
+                            }
+                            if (rear_fhd_packet_capacity >= packet_length)
+                                packet_storage = rear_fhd_packet.get();
+                        }
+                        if (!packet_storage) {
+                            packet_copy.reset(static_cast<unsigned char*>(std::malloc(packet_length)));
+                            packet_storage = packet_copy.get();
+                        }
                         descriptor_copy.reset(static_cast<unsigned char*>(std::malloc(0x20c)));
-                        if (packet_copy && descriptor_copy) {
-                            std::memcpy(packet_copy.get(), payload, packet_length);
-                            auto* data = packet_copy.get();
+                        if (packet_storage && descriptor_copy) {
+                            std::memcpy(packet_storage, payload, packet_length);
+                            auto* data = packet_storage;
                             unsigned char* insertion_link = data;
                             unsigned current = *insertion_link;
                             bool saw_valid = false, chain_ok = true;
@@ -638,7 +723,7 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                                 std::memcpy(data + 0x122b20, &valid_frame, sizeof(valid_frame));
                                 std::memcpy(data + 0x13e0e0, &mapped_frame, sizeof(mapped_frame));
                                 std::memcpy(descriptor_copy.get(), descriptor, 0x20c);
-                                const unsigned char* copied_payload = packet_copy.get();
+                                const unsigned char* copied_payload = packet_storage;
                                 std::memcpy(descriptor_copy.get() + 0x200, &copied_payload, sizeof(copied_payload));
                                 const unsigned char* copied_descriptor = descriptor_copy.get();
                                 std::memcpy(static_cast<unsigned char*>(metadata) + 0xc,
@@ -675,7 +760,10 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
             ALOGI("hal3_frame_metadata_v109 payload=unavailable");
         }
     }
+    atrace_end(ATRACE_TAG_CAMERA);
+    atrace_begin(ATRACE_TAG_CAMERA, "QuarkHAL3 native metadata");
     real(object, metadata);
+    atrace_end(ATRACE_TAG_CAMERA);
     if(handler_trace_sequence<32)ALOGI("hal3_vendor_handler_v106 metadata exit closing=0");
 }
 

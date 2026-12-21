@@ -1,6 +1,7 @@
 // Camera HAL3 module selected by the Quark product configuration.
 cc_library_shared {
     name: "camera.quark_hal3_test",
+    static_libs: ["libjpeg"],
     proprietary: true,
     srcs: ["CameraHal3Module.cpp"],
     compile_multilib: "32",
