@@ -12,6 +12,7 @@
 #include <mutex>
 #include "StaticMetadataV36.h"
 #include "PoolAdapterV44.h"
+#include "RearTorch.h"
 
 namespace {
 std::mutex module_lock;
@@ -22,6 +23,25 @@ void (*prepare_open)() = nullptr;
 void (*prepare_close)() = nullptr;
 hw_device_t* active_device = nullptr;
 int (*vendor_close)(hw_device_t*) = nullptr;
+quark_torch::RearTorch rear_torch;
+const camera_module_callbacks_t* module_callbacks = nullptr;
+
+// Deliver callbacks after releasing module_lock to allow framework reentry.
+struct TorchStatus {
+    const camera_module_callbacks_t* callbacks = nullptr;
+    torch_mode_status_t status = TORCH_MODE_STATUS_NOT_AVAILABLE;
+
+    void update(torch_mode_status_t value) {
+        callbacks = module_callbacks;
+        status = value;
+    }
+
+    ~TorchStatus() {
+        if (callbacks && callbacks->torch_mode_status_change) {
+            callbacks->torch_mode_status_change(callbacks, "0", status);
+        }
+    }
+};
 
 __attribute__((constructor)) void enable_provider_smoke_if_selected() {
     char enabled[PROPERTY_VALUE_MAX] = {};
@@ -251,6 +271,7 @@ int reopen_native_backend(camera3_device_t** output) {
     *output=reinterpret_cast<camera3_device_t*>(opened);return 0;
 }
 int close_device(hw_device_t* device) {
+    TorchStatus torch_status;
     int (*close_fn)(hw_device_t*) = nullptr;
     {
         std::lock_guard<std::mutex> guard(module_lock);
@@ -267,11 +288,13 @@ int close_device(hw_device_t* device) {
         std::lock_guard<std::mutex> guard(module_lock);
         active_device = nullptr;
         vendor_close = nullptr;
+        torch_status.update(TORCH_MODE_STATUS_AVAILABLE_OFF);
     }
     if(facade)delete reinterpret_cast<camera3_device_t*>(device);
     return result;
 }
 int open_device(const hw_module_t* module, const char* name, hw_device_t** output) {
+    TorchStatus torch_status;
     std::lock_guard<std::mutex> guard(module_lock);
     int result = load_vendor_locked();
     if (result != 0) return result;
@@ -281,6 +304,11 @@ int open_device(const hw_module_t* module, const char* name, hw_device_t** outpu
     const long id = std::strtol(name, &end, 10);
     if (end == name || *end || id < 0 || id >= vendor->get_number_of_cameras()) return -EINVAL;
     if (active_device) return -EBUSY; // Multi-camera concurrency is not validated yet.
+    if (rear_torch.active()) {
+        result = rear_torch.disable();
+        if (result != 0) return result;
+        torch_status.update(TORCH_MODE_STATUS_AVAILABLE_OFF);
+    }
     prepare_open();
     hw_device_t* opened = nullptr;
     result = vendor->common.methods->open(&vendor->common, name, &opened);
@@ -333,6 +361,7 @@ int open_device(const hw_module_t* module, const char* name, hw_device_t** outpu
     vendor_close = original_close;
     opened->close = close_device;
     *output = opened;
+    torch_status.update(TORCH_MODE_STATUS_NOT_AVAILABLE);
     return 0;
 }
 int set_callbacks(const camera_module_callbacks_t* callbacks) {
@@ -348,10 +377,28 @@ int set_callbacks(const camera_module_callbacks_t* callbacks) {
     // implements the callbacks API. Quark's camera topology is otherwise fixed.
     if (vendor->common.module_api_version >= CAMERA_MODULE_API_VERSION_2_1 &&
             vendor->set_callbacks) {
-        return vendor->set_callbacks(callbacks);
+        const int callback_result = vendor->set_callbacks(callbacks);
+        if (callback_result != 0) return callback_result;
     }
+    module_callbacks = callbacks;
     return 0;
 }
+
+int set_torch_mode(const char* camera_id, bool enabled) {
+    if (!camera_id) return -EINVAL;
+    if (std::strcmp(camera_id, "1") == 0) return -ENOSYS;
+    if (std::strcmp(camera_id, "0") != 0) return -EINVAL;
+
+    TorchStatus torch_status;
+    std::lock_guard<std::mutex> guard(module_lock);
+    if (active_device) return std::strcmp(active_camera_name, "0") == 0 ? -EBUSY : -EUSERS;
+    const int result = enabled ? rear_torch.enable() : rear_torch.disable();
+    ALOGI("quark_system_torch enabled=%d rc=%d", enabled, result);
+    if (result != 0) return result;
+    torch_status.update(enabled ? TORCH_MODE_STATUS_AVAILABLE_ON : TORCH_MODE_STATUS_AVAILABLE_OFF);
+    return 0;
+}
+
 void vendor_tags(vendor_tag_ops_t* operations) {
     std::lock_guard<std::mutex> guard(module_lock);
     if (!operations) return;
@@ -394,7 +441,7 @@ extern "C" {
 camera_module_t HAL_MODULE_INFO_SYM = {
     .common = {
         .tag = HARDWARE_MODULE_TAG,
-        .module_api_version = CAMERA_MODULE_API_VERSION_2_2,
+        .module_api_version = CAMERA_MODULE_API_VERSION_2_4,
         .hal_api_version = HARDWARE_HAL_API_VERSION,
         .id = CAMERA_HARDWARE_MODULE_ID,
         .name = "Quark isolated HAL3 integration test",
@@ -405,5 +452,6 @@ camera_module_t HAL_MODULE_INFO_SYM = {
     .get_camera_info = integration_camera_info,
     .set_callbacks = set_callbacks,
     .get_vendor_tag_ops = vendor_tags,
+    .set_torch_mode = set_torch_mode,
 };
 }
