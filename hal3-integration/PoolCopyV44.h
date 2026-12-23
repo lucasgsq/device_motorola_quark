@@ -1,5 +1,6 @@
 #pragma once
 #include <hardware/camera3.h>
+#include "JpegOrientation.h"
 #include <hardware/gralloc.h>
 #include <ui/GraphicBuffer.h>
 #include <ui/GraphicBufferMapper.h>
@@ -106,11 +107,13 @@ inline void quark_audit_yuv(unsigned frame, const char* stage, const android_ycb
 }
 
 inline bool quark_copy_yuv_v40(buffer_handle_t source, buffer_handle_t target,
-        unsigned width, unsigned height, uint32_t frame_number = UINT32_MAX) {
+        unsigned width, unsigned height, uint32_t frame_number = UINT32_MAX,
+        const android_ycbcr* locked_input = nullptr, bool paired_hd60 = false) {
     if (!source || !target || !width || !height || width > 5248 || height > 3936 ||
             width % 2 || height % 2 || source == target) return false;
     static std::atomic<unsigned> pixel_audit_sequence{0};
-    const unsigned pixel_audit_frame=pixel_audit_sequence.fetch_add(1);
+    const unsigned pixel_audit_frame = paired_hd60 ? UINT32_MAX :
+            pixel_audit_sequence.fetch_add(1);
     const char* audit_flag=std::getenv("QUARK_HAL3_PIXEL_AUDIT_TEST");
     const bool audit=(audit_flag && std::strcmp(audit_flag,"1")==0) ||
             pixel_audit_frame < 3;
@@ -124,7 +127,9 @@ inline bool quark_copy_yuv_v40(buffer_handle_t source, buffer_handle_t target,
     auto& mapper = android::GraphicBufferMapper::get();
     android_ycbcr input{}, output{};
     const android::Rect bounds(width, height);
-    const int source_lock = mapper.lockYCbCr(source, GRALLOC_USAGE_SW_READ_OFTEN, bounds, &input);
+    const int source_lock = locked_input ? 0 :
+            mapper.lockYCbCr(source, GRALLOC_USAGE_SW_READ_OFTEN, bounds, &input);
+    if (locked_input) input = *locked_input;
     if (source_lock != 0) {
         if (sample) ALOGW("quark_yuv_copy_audit frame=%u source_lock=%d", frame_number, source_lock);
         return false;
@@ -138,7 +143,7 @@ inline bool quark_copy_yuv_v40(buffer_handle_t source, buffer_handle_t target,
         target_lock = mapper.lockYCbCr(target, GRALLOC_USAGE_SW_WRITE_OFTEN, bounds, &output);
     }
     if (target_lock != 0) {
-        mapper.unlock(source);
+        if (!locked_input) mapper.unlock(source);
         return false;
     }
     auto valid = [&](const android_ycbcr& plane) {
@@ -249,12 +254,12 @@ inline bool quark_copy_yuv_v40(buffer_handle_t source, buffer_handle_t target,
         static_cast<size_t>(output.chroma_step),
         reinterpret_cast<uintptr_t>(output.cr) == reinterpret_cast<uintptr_t>(output.cb) + 1);
     const int target_unlock = mapper.unlock(target);
-    const int source_unlock = mapper.unlock(source);
+    const int source_unlock = locked_input ? 0 : mapper.unlock(source);
     return ok && identical && target_unlock == 0 && source_unlock == 0;
 }
 
 inline bool quark_copy_blob_v42(const android::sp<android::GraphicBuffer>& source,
-        const android::sp<android::GraphicBuffer>& target) {
+        const android::sp<android::GraphicBuffer>& target, int orientation) {
     const auto handle=source->handle;
     if (!handle || handle->numFds!=2 || handle->numInts!=12 || handle->data[2]!=0x676d736d) return false;
     const int allocation=handle->data[4];
@@ -263,7 +268,7 @@ inline bool quark_copy_blob_v42(const android::sp<android::GraphicBuffer>& sourc
     const bool in_locked=source->lock(GRALLOC_USAGE_SW_READ_RARELY,&input)==0;
     const bool out_locked=target->lock(GRALLOC_USAGE_SW_WRITE_OFTEN,&output)==0;
     bool ok=in_locked && out_locked && input && output;
-    unsigned bytes=0;
+    size_t bytes=0;
     if (ok) {
         const size_t capacities[]={source->getWidth(),static_cast<size_t>(handle->data[11]),static_cast<size_t>(allocation)};
         for (size_t capacity:capacities) {
@@ -282,13 +287,17 @@ inline bool quark_copy_blob_v42(const android::sp<android::GraphicBuffer>& sourc
         ok=bytes>0 && destination_capacity>=bytes+sizeof(camera3_jpeg_blob_t);
         if (ok) {
             std::memcpy(output,input,bytes);
-            camera3_jpeg_blob_t footer{};footer.jpeg_blob_id=CAMERA3_JPEG_BLOB_ID;footer.jpeg_size=bytes;
-            std::memcpy(static_cast<unsigned char*>(output)+destination_capacity-sizeof(footer),&footer,sizeof(footer));
-            ok=std::memcmp(input,output,bytes)==0;
+            auto* data=static_cast<unsigned char*>(output);
+            camera3_jpeg_blob_t footer{};
+            if (!quark_jpeg::setOrientation(data,bytes,destination_capacity-sizeof(footer),orientation))
+                std::printf("quark_jpeg_orientation unchanged angle=%d\n",orientation);
+            footer.jpeg_blob_id=CAMERA3_JPEG_BLOB_ID;
+            footer.jpeg_size=bytes;
+            std::memcpy(data+destination_capacity-sizeof(footer),&footer,sizeof(footer));
         }
     }
     if (out_locked) ok=(target->unlock()==0)&&ok;
     if (in_locked) ok=(source->unlock()==0)&&ok;
-    std::printf("client_blob_v42 bytes=%u identical=%d\n",bytes,ok);
+    std::printf("client_blob_v42 bytes=%zu good=%d\n",bytes,ok);
     return ok;
 }

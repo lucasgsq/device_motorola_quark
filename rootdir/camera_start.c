@@ -128,7 +128,7 @@ int main(void) {
     }
     // The frontend shares these locks through the camera group.
     // The files can persist across boots; a lock only lives with an open fd.
-    const char *const scopes[] = {QUARK_FRONT_AXI_SCOPE, QUARK_FRONT_VIDEO_SCOPE};
+    const char *const scopes[] = {QUARK_FRONT_AXI_SCOPE, QUARK_FRONT_VIDEO_SCOPE, QUARK_HD60_SCOPE};
     for (size_t i = 0; i < sizeof(scopes) / sizeof(scopes[0]); ++i) {
         const int fd = open(scopes[i], O_RDONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0640);
         if (fd < 0) {

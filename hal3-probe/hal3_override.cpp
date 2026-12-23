@@ -302,6 +302,12 @@ bool metadata_observer_closing = false;
 std::mutex fhd_submission_lock;
 QuarkHal3SubmittedRequest fhd_submission{};
 
+constexpr bool hd60_wait_for_requested_sof(bool matched_request, uint32_t scheduled_sof,
+        uint32_t current_sof) {
+    const auto remaining = static_cast<int32_t>(scheduled_sof - current_sof);
+    return matched_request && remaining > 0 && remaining <= 8;
+}
+
 bool read_fhd_submission(QuarkHal3SubmittedRequest& submitted) {
     std::lock_guard<std::mutex> guard(fhd_submission_lock);
     if (!(fhd_submission.flags & QUARK_HAL3_SUBMITTED_REAR_VIDEO))
@@ -444,7 +450,16 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                 const bool fast_video = short_video_wait && have_submitted_frame_v215 &&
                         (submission.flags & QUARK_HAL3_SUBMITTED_REAR_VIDEO) &&
                         !(submission.flags & QUARK_HAL3_SUBMITTED_STILL);
-                const unsigned map_attempts = fast_video ? 2u : (rear_fhd_video ? 3u : 16u);
+                const bool rear_hd60 = have_submitted_frame_v215 &&
+                        (submission.flags & QUARK_HAL3_SUBMITTED_REAR_HD60) &&
+                        !(submission.flags & QUARK_HAL3_SUBMITTED_STILL);
+                const unsigned map_attempts = (fast_video || rear_hd60) ? 2u :
+                        (rear_fhd_video ? 3u : 16u);
+                if (rear_hd60) {
+                    static std::atomic<bool> reported_hd60{false};
+                    if (!reported_hd60.exchange(true, std::memory_order_relaxed))
+                        ALOGI("quark_hal3_hd60_metadata direct_reuse=1 attempts=2");
+                }
                 if (fast_video) {
                     static std::atomic<unsigned> reported_formats{0};
                     const unsigned format = submission.flags & QUARK_HAL3_SUBMITTED_REAR_VIDEO;
@@ -461,6 +476,34 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                 // that has no corresponding Android capture request.
                 // Allow the matching Android request to enter the vendor
                 // queue before synthesizing metadata for the next sensor SOF.
+                static std::mutex metadata_submitted_queue_mutex_v215;
+                static bool metadata_submitted_queue_started_v215 = false;
+                static uint32_t metadata_submitted_queue_session_v215 = 0;
+                static uint32_t metadata_submitted_queue_emitted_v215 = 0;
+                static uint32_t metadata_submitted_queue_sensor_v215 = 0;
+                static uint32_t metadata_submitted_queue_first_frame = 0;
+
+                static unsigned hd60_metadata_waits = 0;
+                const bool hd60_exact = rear_hd60;
+                bool check_hd60_request = false;
+                uint32_t hd60_session = 0, hd60_request = 0;
+                uint32_t hd60_scheduled_sof = 0;
+                bool hd60_have_scheduled_sof = false;
+                if (rear_hd60 && hd60_exact) {
+                    std::lock_guard<std::mutex> guard(metadata_submitted_queue_mutex_v215);
+                    check_hd60_request = metadata_submitted_queue_started_v215 &&
+                            metadata_submitted_queue_first_frame == backend_first_frame &&
+                            static_cast<int32_t>(sensor_frame - metadata_submitted_queue_sensor_v215) >= 0;
+                    hd60_session = metadata_submitted_queue_session_v215;
+                    hd60_request = metadata_submitted_queue_emitted_v215 + 1;
+                    check_hd60_request &= static_cast<int32_t>(submitted_frame_v215 - hd60_request) >= 0;
+                }
+                const auto observe_hd60_request = [&](const uint32_t* record) {
+                    if (check_hd60_request && record[1] == hd60_session && record[3] == hd60_request) {
+                        hd60_scheduled_sof = record[2];
+                        hd60_have_scheduled_sof = true;
+                    }
+                };
                 for (; metadata_map_retry_v204 < map_attempts && !found &&
                         newest_mapped_sensor_v206 < sensor_frame;
                         ++metadata_map_retry_v204) {
@@ -476,9 +519,32 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                             std::getenv("QUARK_HAL3_BATCH_MAP_READ_TEST");
                     if (batch && std::strcmp(batch, "1") == 0) {
                         uint32_t records[1024][4];
-                        const ssize_t bytes =
-                                pread(fd, records, sizeof(records),
-                                      request_map_tail_offset(fd, sizeof(records[0]), sizeof(records)));
+                        ssize_t bytes = -1;
+                        bool recent_covers_request = false;
+                        if (rear_hd60 && hd60_exact) {
+                            constexpr size_t recent_capacity = 64 * sizeof(records[0]);
+                            bytes = pread(fd, records, recent_capacity,
+                                          request_map_tail_offset(fd, sizeof(records[0]), recent_capacity));
+                            if (bytes >= static_cast<ssize_t>(sizeof(records[0])) &&
+                                    bytes % static_cast<ssize_t>(sizeof(records[0])) == 0) {
+                                const auto* oldest = records[0];
+                                const bool covers_sof = oldest[2] <= sensor_frame;
+                                const bool covers_pending = !check_hd60_request ||
+                                        (oldest[1] == hd60_session && oldest[3] <= hd60_request);
+                                recent_covers_request = oldest[0] == 0x51484d31u &&
+                                        belongs_to_backend(oldest[3]) && covers_sof && covers_pending;
+                                if (recent_covers_request) {
+                                    static std::atomic<bool> reported{false};
+                                    if (!reported.exchange(true, std::memory_order_relaxed))
+                                        ALOGI("quark_hd60_request_map recent_records=64");
+                                }
+                            }
+                        }
+                        // An earlier SOF or pending request may be outside the short window.
+                        if (!recent_covers_request) {
+                            bytes = pread(fd, records, sizeof(records),
+                                          request_map_tail_offset(fd, sizeof(records[0]), sizeof(records)));
+                        }
                         const size_t count = bytes > 0 ?
                                 static_cast<size_t>(bytes) /
                                         sizeof(records[0]) : 0;
@@ -487,6 +553,7 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                             if (record[0] != 0x51484d31u ||
                                     !belongs_to_backend(record[3]))
                                 continue;
+                            observe_hd60_request(record);
                             if (!newest_mapped_session_v210 ||
                                     record[2] > newest_mapped_sensor_v206) {
                                 newest_mapped_sensor_v206 = record[2];
@@ -509,6 +576,7 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                             if (record[0] != 0x51484d31u ||
                                     !belongs_to_backend(record[3]))
                                 continue;
+                            observe_hd60_request(record);
                             if (!newest_mapped_session_v210 ||
                                     record[2] > newest_mapped_sensor_v206) {
                                 newest_mapped_sensor_v206 = record[2];
@@ -542,13 +610,6 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                             newest_mapped_android_v210, mapped_frame,
                             mapped_session);
                 }
-
-                static std::mutex metadata_submitted_queue_mutex_v215;
-                static bool metadata_submitted_queue_started_v215 = false;
-                static uint32_t metadata_submitted_queue_session_v215 = 0;
-                static uint32_t metadata_submitted_queue_emitted_v215 = 0;
-                static uint32_t metadata_submitted_queue_sensor_v215 = 0;
-                static uint32_t metadata_submitted_queue_first_frame = 0;
 
                 if (have_submitted_frame_v215 &&
                         (submission.flags & QUARK_HAL3_SUBMITTED_STILL)) {
@@ -609,6 +670,7 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                              available_session_v215 !=
                                      metadata_submitted_queue_session_v215)) {
                         metadata_submitted_queue_started_v215 = false;
+                        hd60_metadata_waits = 0;
                     }
 
                     metadata_submitted_queue_first_frame = backend_first_frame;
@@ -645,6 +707,22 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                             mapped_session = 0;
                             mapped_frame = 0;
                         }
+                    } else if (check_hd60_request &&
+                            hd60_session == metadata_submitted_queue_session_v215 &&
+                            hd60_request == metadata_submitted_queue_emitted_v215 + 1 &&
+                            hd60_metadata_waits < 8 &&
+                            hd60_wait_for_requested_sof(hd60_have_scheduled_sof,
+                                    hd60_scheduled_sof, sensor_frame)) {
+                        // This callback precedes the recorded SOF of the pending
+                        // request. Leave its credit and metadata pending.
+                        found = false;
+                        mapped_session = 0;
+                        mapped_frame = 0;
+                        ++hd60_metadata_waits;
+                        static std::atomic<unsigned> waits{0};
+                        if (waits.fetch_add(1, std::memory_order_relaxed) < 16)
+                            ALOGI("quark_hal3_hd60_metadata_wait_exact sensor=%u target=%u request=%u",
+                                    sensor_frame, hd60_scheduled_sof, hd60_request);
                     } else if (have_submitted_frame_v215 &&
                             static_cast<int32_t>(
                                     submitted_frame_v215 -
@@ -655,6 +733,7 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                                 metadata_submitted_queue_emitted_v215 + 1;
                         metadata_submitted_queue_emitted_v215 =
                                 mapped_frame;
+                        hd60_metadata_waits = 0;
                         found = true;
                     } else {
                         found = false;
@@ -683,7 +762,7 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                     constexpr unsigned packet_stride = 0x36b8;
                     if (packet_length >= 94u * packet_stride + 1 && packet_length <= 8u * 1024 * 1024) {
                         unsigned char* packet_storage = nullptr;
-                        if (rear_fhd_video) {
+                        if (rear_fhd_video || rear_hd60) {
                             if (rear_fhd_packet_capacity < packet_length) {
                                 auto* replacement = static_cast<unsigned char*>(
                                         std::malloc(packet_length));

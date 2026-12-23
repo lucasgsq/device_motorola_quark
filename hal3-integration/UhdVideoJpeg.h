@@ -13,11 +13,19 @@
 #include <cstring>
 #include <new>
 #include <memory>
+#include <algorithm>
 #include <jpeglib.h>
 
 namespace quark_uhd_jpeg {
 constexpr unsigned kWidth = 3840;
 constexpr unsigned kHeight = 2160;
+constexpr unsigned kFullHdWidth = 1920;
+constexpr unsigned kFullHdHeight = 1080;
+
+inline bool supported_size(unsigned width, unsigned height) {
+    return (width == kWidth && height == kHeight) ||
+            (width == kFullHdWidth && height == kFullHdHeight);
+}
 
 struct Encoder {
     jpeg_compress_struct jpeg{};
@@ -30,11 +38,11 @@ struct Encoder {
     unsigned char cr[8][kWidth / 2];
 };
 
-inline size_t encode(const android_ycbcr& yuv, unsigned char* output,
-                     size_t capacity, int quality, int orientation) {
-    if (!yuv.y || !yuv.cb || !yuv.cr || yuv.ystride < kWidth ||
+inline size_t encode(const android_ycbcr& yuv, unsigned width, unsigned height,
+                     unsigned char* output, size_t capacity, int quality, int orientation) {
+    if (!supported_size(width, height) || !yuv.y || !yuv.cb || !yuv.cr || yuv.ystride < width ||
             yuv.chroma_step < 1 || yuv.chroma_step > 4 ||
-            yuv.cstride < (kWidth / 2 - 1) * yuv.chroma_step + 1)
+            yuv.cstride < (width / 2 - 1) * yuv.chroma_step + 1)
         return 0;
 
     // Keep libjpeg state outside the stack frame affected by longjmp.
@@ -65,8 +73,8 @@ inline size_t encode(const android_ycbcr& yuv, unsigned char* output,
     encoder->destination.term_destination = [](j_compress_ptr) {};
     auto& jpeg = encoder->jpeg;
     jpeg.dest = &encoder->destination;
-    jpeg.image_width = kWidth;
-    jpeg.image_height = kHeight;
+    jpeg.image_width = width;
+    jpeg.image_height = height;
     jpeg.input_components = 3;
     jpeg.in_color_space = JCS_YCbCr;
     jpeg_set_defaults(&jpeg);
@@ -89,18 +97,18 @@ inline size_t encode(const android_ycbcr& yuv, unsigned char* output,
     }
     jpeg_write_marker(&jpeg, JPEG_APP0 + 1, exif, sizeof(exif));
 
-    for (unsigned y = 0; y < kHeight; y += 16) {
+    for (unsigned y = 0; y < height; y += 16) {
         JSAMPROW luma[16], blue[8], red[8];
         for (unsigned row = 0; row < 16; ++row)
-            luma[row] = static_cast<unsigned char*>(yuv.y) + (y + row) * yuv.ystride;
+            luma[row] = static_cast<unsigned char*>(yuv.y) + std::min(y + row, height - 1) * yuv.ystride;
         for (unsigned row = 0; row < 8; ++row) {
             const auto* cb = static_cast<const unsigned char*>(yuv.cb) +
-                    (y / 2 + row) * yuv.cstride;
+                    std::min(y / 2 + row, height / 2 - 1) * yuv.cstride;
             const auto* cr = static_cast<const unsigned char*>(yuv.cr) +
-                    (y / 2 + row) * yuv.cstride;
+                    std::min(y / 2 + row, height / 2 - 1) * yuv.cstride;
             blue[row] = encoder->cb[row];
             red[row] = encoder->cr[row];
-            for (unsigned x = 0; x < kWidth / 2; ++x) {
+            for (unsigned x = 0; x < width / 2; ++x) {
                 blue[row][x] = cb[x * yuv.chroma_step];
                 red[row][x] = cr[x * yuv.chroma_step];
             }
@@ -122,22 +130,27 @@ inline size_t encode(const android_ycbcr& yuv, unsigned char* output,
 struct Pixels {
     std::unique_ptr<unsigned char[]> bytes;
     android_ycbcr yuv{};
+    unsigned width = 0;
+    unsigned height = 0;
 };
 
-inline std::shared_ptr<Pixels> stage(buffer_handle_t source) {
-    constexpr size_t luma_size = static_cast<size_t>(kWidth) * kHeight;
+inline std::shared_ptr<Pixels> stage(buffer_handle_t source, unsigned width, unsigned height) {
+    if (!supported_size(width, height)) return nullptr;
+    const size_t luma_size = static_cast<size_t>(width) * height;
     auto frame = std::make_shared<Pixels>();
+    frame->width = width;
+    frame->height = height;
     frame->bytes.reset(new (std::nothrow) unsigned char[luma_size + luma_size / 2]);
     if (!frame->bytes) return nullptr;
 
     auto& mapper = android::GraphicBufferMapper::get();
     android_ycbcr input{};
     if (mapper.lockYCbCr(source, GRALLOC_USAGE_SW_READ_OFTEN,
-                        android::Rect(kWidth, kHeight), &input) != 0)
+                        android::Rect(width, height), &input) != 0)
         return nullptr;
-    const bool valid = input.y && input.cb && input.cr && input.ystride >= kWidth &&
+    const bool valid = input.y && input.cb && input.cr && input.ystride >= width &&
             input.chroma_step >= 1 && input.chroma_step <= 4 &&
-            input.cstride >= (kWidth / 2 - 1) * input.chroma_step + 1;
+            input.cstride >= (width / 2 - 1) * input.chroma_step + 1;
     if (valid) {
         auto* y = frame->bytes.get();
         auto* chroma = y + luma_size;
@@ -145,25 +158,25 @@ inline std::shared_ptr<Pixels> stage(buffer_handle_t source) {
         const auto* cr = static_cast<const unsigned char*>(input.cr);
         const uintptr_t cb_addr = reinterpret_cast<uintptr_t>(cb);
         const uintptr_t cr_addr = reinterpret_cast<uintptr_t>(cr);
-        const bool interleaved = input.chroma_step == 2 && input.cstride >= kWidth &&
+        const bool interleaved = input.chroma_step == 2 && input.cstride >= width &&
                 (cb_addr + 1 == cr_addr || cr_addr + 1 == cb_addr);
         const bool cr_first = interleaved && cr_addr < cb_addr;
         frame->yuv.y = y;
         frame->yuv.cb = chroma + (cr_first ? 1 : 0);
         frame->yuv.cr = chroma + (cr_first ? 0 : 1);
-        frame->yuv.ystride = frame->yuv.cstride = kWidth;
+        frame->yuv.ystride = frame->yuv.cstride = width;
         frame->yuv.chroma_step = 2;
-        for (unsigned row = 0; row < kHeight; ++row)
-            std::memcpy(y + row * kWidth,
+        for (unsigned row = 0; row < height; ++row)
+            std::memcpy(y + row * width,
                         static_cast<const unsigned char*>(input.y) + row * input.ystride,
-                        kWidth);
-        for (unsigned row = 0; row < kHeight / 2; ++row) {
-            auto* dst = chroma + row * kWidth;
+                        width);
+        for (unsigned row = 0; row < height / 2; ++row) {
+            auto* dst = chroma + row * width;
             const size_t offset = row * input.cstride;
             if (interleaved) {
-                std::memcpy(dst, (cr_first ? cr : cb) + offset, kWidth);
+                std::memcpy(dst, (cr_first ? cr : cb) + offset, width);
             } else {
-                for (unsigned col = 0; col < kWidth / 2; ++col) {
+                for (unsigned col = 0; col < width / 2; ++col) {
                     dst[2 * col] = cb[offset + col * input.chroma_step];
                     dst[2 * col + 1] = cr[offset + col * input.chroma_step];
                 }
@@ -188,7 +201,8 @@ inline bool copy(const Pixels& frame, buffer_handle_t target, unsigned capacity,
         camera3_jpeg_blob_t info{};
         unsigned char* footer = bytes + capacity - sizeof(info);
         std::memset(footer, 0, sizeof(info));
-        size = encode(frame.yuv, bytes, capacity - sizeof(info), quality, orientation);
+        size = encode(frame.yuv, frame.width, frame.height, bytes,
+                capacity - sizeof(info), quality, orientation);
         if (size) {
             info.jpeg_blob_id = CAMERA3_JPEG_BLOB_ID;
             info.jpeg_size = size;

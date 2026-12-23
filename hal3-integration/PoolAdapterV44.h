@@ -1,5 +1,6 @@
 #include "StillRequestMetadata.h"
 #include "FrontVideoScope.h"
+#include "Hd60Scope.h"
 #include "PhotoCdsScope.h"
 #pragma once
 // Opt-in bridge prototype, still API 3.0. One configuration per open.
@@ -46,7 +47,12 @@ struct Output {
     int jpeg_orientation = 0;
     camera3_stream_t* pool_stream() const { return video_source ? video_source : stream; }
 };
-struct Frame { uint32_t number=0; unsigned remaining=0; std::vector<Output> outputs; std::atomic<bool> request_failed{false}; std::chrono::steady_clock::time_point submitted,native_started{},native_returned{}; bool native_started_valid=false,native_returned_valid=false; unsigned result_callbacks=0,callbacks_during_native=0; };
+struct Hd60PreviewPair {
+    int encoder = -1;
+    int preview = -1;
+};
+struct Frame { Hd60PreviewPair hd60; uint32_t number=0; unsigned remaining=0; std::vector<Output> outputs; std::atomic<bool> request_failed{false}; std::chrono::steady_clock::time_point submitted,native_started{},native_returned{}; bool native_started_valid=false,native_returned_valid=false; unsigned result_callbacks=0,callbacks_during_native=0; };
+struct Pool;
 struct Job {
     std::shared_ptr<Frame> frame;
     unsigned output=0;
@@ -55,6 +61,8 @@ struct Job {
     bool return_client_only=false;
     bool source_released=false;
     std::shared_ptr<quark_uhd_jpeg::Pixels> pixels;
+    Pool* preview_pool = nullptr;
+    unsigned preview_output = 0;
 };
 struct Pool {
     camera3_stream_t* stream=nullptr;
@@ -78,6 +86,7 @@ struct Context {
     uint32_t backend_first_frame=0;
     bool front_facing = false;
     quark_front_scope::Signal front_sensor_timing;
+    quark_hd60::Scope hd60_scope;
     quark_front_scope::Signal cpp_fhd_recording;
     quark_photo_cds::Signal photo_cds;
     bool rear_photo_session = false;
@@ -193,7 +202,27 @@ inline bool import_output_v46(Context* c,Pool* pool,Output& output,uint32_t fram
     {std::lock_guard<std::mutex> guard(c->lock);++c->imported_count;}
     return true;
 }
-inline void deliver(Context* c,Pool* pool,const Job& job,bool copy) {
+// Called under c->lock by the native result or the existing idle-tail path.
+inline void attach_hd60_preview(Context* c, Job& job) {
+    const auto pair = job.frame->hd60;
+    if (pair.preview < 0 || static_cast<int>(job.output) != pair.encoder) return;
+    auto& preview = job.frame->outputs[pair.preview];
+    if (preview.queued || preview.completed) return;
+    auto* preview_pool = c->pool(preview.pool_stream());
+    if (!preview_pool) return;
+    preview.queued = true;
+    job.preview_pool = preview_pool;
+    job.preview_output = pair.preview;
+}
+
+struct Hd60PreviewResult {
+    camera3_stream_buffer_t buffer{};
+    bool notify_error = false;
+};
+
+inline void deliver(Context* c,Pool* pool,const Job& job,bool copy,
+        buffer_handle_t borrowed_source = nullptr, Hd60PreviewResult* deferred = nullptr,
+        const android_ycbcr* borrowed_view = nullptr) {
     CallbackScopeV52 callback_scope(c);
     auto& output=job.frame->outputs[job.output];
     bool already_error=false;
@@ -201,13 +230,15 @@ inline void deliver(Context* c,Pool* pool,const Job& job,bool copy) {
     // No CPU copy touches an external buffer on cancellation. Do not wait on
     // the private source's release fence merely to return that external buffer.
     const bool fence_ready=copy?ready(job.fence):true;
-    bool good=copy && job.good && !already_error && !job.frame->request_failed.load() && fence_ready;
+    const bool source_ready = copy && job.good && fence_ready && !job.frame->request_failed.load();
+    bool good = source_ready && !already_error;
     if(job.fence>=0) ::close(job.fence);
     if(good && copy && !output.video_source && c->import_clients && c->async_import)
         good=import_output_v46(c,pool,output,job.frame->number);
     const auto copy_begin=std::chrono::steady_clock::now();
     if (good && output.video_source && !job.source_released) {
-        auto pixels = quark_uhd_jpeg::stage(pool->buffers[output.slot]->handle);
+        auto pixels = quark_uhd_jpeg::stage(pool->buffers[output.slot]->handle,
+                pool->width, pool->height);
         if (pixels) {
             std::lock_guard<std::mutex> guard(c->lock);
             if (!c->closing && !c->stopping && !job.frame->request_failed.load() &&
@@ -224,6 +255,19 @@ inline void deliver(Context* c,Pool* pool,const Job& job,bool copy) {
         }
         // Report a buffer error through the ordinary delivery path.
         good = false;
+    }
+    const auto paired_source = job.preview_pool && source_ready ?
+            pool->buffers[output.slot]->handle : nullptr;
+    auto* mapper = paired_source ? &android::GraphicBufferMapper::get() : nullptr;
+    android_ycbcr source_view{};
+    const bool shared_lock = mapper && mapper->lockYCbCr(paired_source,
+            GRALLOC_USAGE_SW_READ_OFTEN, android::Rect(pool->width, pool->height),
+            &source_view) == 0;
+    const auto* mapped_input = shared_lock ? &source_view : borrowed_view;
+    if (shared_lock) {
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true, std::memory_order_relaxed))
+            ALOGI("quark_hd60_share_yuv_read_lock active");
     }
     if(good && copy) {
         const auto source = output.video_source ? android::sp<android::GraphicBuffer>{} :
@@ -248,13 +292,30 @@ inline void deliver(Context* c,Pool* pool,const Job& job,bool copy) {
                     good=quark_copy_blob_v42(source,target);
                 }
             }
-        } else good=quark_copy_yuv_v40(source->handle,
+        } else good=quark_copy_yuv_v40(borrowed_source ? borrowed_source : source->handle,
                     output.imported.get()?output.imported->handle:output.external,
-                    pool->stream->width,pool->stream->height,job.frame->number);
+                    pool->stream->width,pool->stream->height,job.frame->number,
+                    mapped_input, job.preview_pool || deferred);
     } else good=false;
     if(copy && job.good && !output.video_source) {
         pool->copy_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-copy_begin).count();
         ++pool->copies;
+    }
+    Hd60PreviewResult preview_result;
+    if (job.preview_pool) {
+        // The encoder slot stays busy through both copies. The preview's
+        // reserved slot was never submitted, so it can be released on error.
+        Job preview{job.frame, job.preview_output, -1, paired_source != nullptr};
+        deliver(c, job.preview_pool, preview, paired_source != nullptr, paired_source,
+                &preview_result, mapped_input);
+    }
+    // Release the native allocation before returning either framework buffer.
+    if (shared_lock && mapper->unlock(paired_source) != 0) {
+        good = false;
+        if (preview_result.buffer.status == CAMERA3_BUFFER_STATUS_OK) {
+            preview_result.buffer.status = CAMERA3_BUFFER_STATUS_ERROR;
+            preview_result.notify_error = !job.frame->request_failed.load();
+        }
     }
     bool notify_error=false;
     {
@@ -268,13 +329,14 @@ inline void deliver(Context* c,Pool* pool,const Job& job,bool copy) {
     if(frame_trace_count.fetch_add(1)<48)ALOGI(
         "frame_flow_v104 deliver frame=%u stream=%p fmt=%#x size=%ux%u source_ok=%d copy=%d delivered_ok=%d error_notify=%d\n",
         job.frame->number,static_cast<void*>(output.stream),pool->stream->format,pool->stream->width,pool->stream->height,job.good,copy,good,notify_error);
-    if(notify_error) {
+    const auto notify_buffer_error = [&](camera3_stream_t* stream) {
         camera3_notify_msg_t error{};error.type=CAMERA3_MSG_ERROR;
         error.message.error.frame_number=job.frame->number;
-        error.message.error.error_stream=output.stream;
+        error.message.error.error_stream=stream;
         error.message.error.error_code=CAMERA3_MSG_ERROR_BUFFER;
         c->client->notify(c->client,&error);
-    }
+    };
+    if (notify_error && !job.preview_pool && !deferred) notify_buffer_error(output.stream);
     camera3_stream_buffer_t buffer{};
     buffer.stream=output.stream;buffer.buffer=&output.external;
     buffer.status=good?CAMERA3_BUFFER_STATUS_OK:CAMERA3_BUFFER_STATUS_ERROR;
@@ -305,6 +367,21 @@ inline void deliver(Context* c,Pool* pool,const Job& job,bool copy) {
     if(delivery_timing_count.fetch_add(1)<64)ALOGI(
         "frame_timing_v143 output_delivery frame=%u age_ms=%.3f good=%d fence_ready=%d",
         job.frame->number,delivery_age_ms,good,fence_ready);
+    if (deferred) {
+        deferred->buffer = buffer;
+        deferred->notify_error = notify_error;
+        return;
+    }
+    if (job.preview_pool) {
+        // Both slots are released before callbacks can queue another request.
+        if (notify_error) notify_buffer_error(output.stream);
+        if (preview_result.notify_error) notify_buffer_error(preview_result.buffer.stream);
+        camera3_stream_buffer_t buffers[] = {buffer, preview_result.buffer};
+        result.num_output_buffers = 2;
+        result.output_buffers = buffers;
+        c->client->process_capture_result(c->client, &result);
+        return;
+    }
     c->client->process_capture_result(c->client,&result);
 }
 // With no subsequent request, some legacy streams leave one native buffer
@@ -322,10 +399,12 @@ inline bool take_idle_tail(Context* c,Pool* p,Job& job) {
         const auto& frame=entry.second;
         for(unsigned i=0;i<frame->outputs.size();++i) {
             auto& out=frame->outputs[i];
-            if(out.pool_stream()!=p->stream || out.queued || out.completed)continue;
+            if(out.pool_stream()!=p->stream || out.queued || out.completed ||
+                    static_cast<int>(i) == frame->hd60.preview)continue;
             out.queued=true;
             p->quarantined.emplace(out.slot,entry.first);
             job={frame,i,-1,false,true};
+            attach_hd60_preview(c, job);
             ALOGI("quark_hal3_return_idle_tail frame=%u slot=%u",entry.first,out.slot);
             return true;
         }
@@ -532,6 +611,7 @@ inline void result_callback(const camera3_callback_ops_t* callback,const camera3
                     result->frame_number,n,out.slot,
                     static_cast<const void*>(*buffer.buffer),p->jobs.size());
             Job job{held,n,buffer.release_fence,buffer.status==CAMERA3_BUFFER_STATUS_OK};
+            attach_hd60_preview(c, job);
             if(c->closing && c->close_errors_enabled) {
                 c->deferred_close.push_back({p,job});guard.unlock();
             }
@@ -681,6 +761,20 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
         usage.push_back(s->usage);
     }
     if(c->three_streams_v65 && (processed_streams>2 || stall_streams>1))return -EINVAL;
+    const bool hd60_requested = configuration->operation_mode == quark_hd60::kOperationMode;
+    if (hd60_requested) {
+        if (!c->facade || c->front_facing || configuration->num_streams != 2)
+            return -EINVAL;
+        unsigned encoders = 0;
+        for (unsigned i = 0; i < configuration->num_streams; ++i) {
+            const auto* stream = configuration->streams[i];
+            if (stream->format != HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED ||
+                    stream->width != 1280 || stream->height != 720)
+                return -EINVAL;
+            encoders += (usage[i] & GRALLOC_USAGE_HW_VIDEO_ENCODER) != 0;
+        }
+        if (encoders != 1) return -EINVAL;
+    }
     if(c->stream_preflight_v67)for(unsigned i=0;i<configuration->num_streams;++i) {
         const auto* s=configuration->streams[i];
         if(!quark_advertised_stream_v67(c->template_characteristics,s->format,s->width,s->height)) {
@@ -864,12 +958,16 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
         for (unsigned i = 0; i < configuration->num_streams; ++i) {
             auto* stream = configuration->streams[i];
             if (stream->stream_type != CAMERA3_STREAM_OUTPUT) continue;
-            const bool uhd = stream->width == quark_uhd_jpeg::kWidth &&
-                    stream->height == quark_uhd_jpeg::kHeight;
-            if (uhd && stream->format == HAL_PIXEL_FORMAT_BLOB && stream->data_space == 0x101) {
+            const bool snapshot_size = quark_uhd_jpeg::supported_size(
+                    stream->width, stream->height);
+            const bool fullhd = stream->width == quark_uhd_jpeg::kFullHdWidth &&
+                    stream->height == quark_uhd_jpeg::kFullHdHeight;
+            if (snapshot_size && stream->format == HAL_PIXEL_FORMAT_BLOB &&
+                    (stream->data_space == 0x101 ||
+                     (fullhd && stream->data_space == HAL_DATASPACE_UNKNOWN))) {
                 jpeg = stream;
             } else if (stream->format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED) {
-                if (uhd && (usage[i] & GRALLOC_USAGE_HW_VIDEO_ENCODER))
+                if (snapshot_size && (usage[i] & GRALLOC_USAGE_HW_VIDEO_ENCODER))
                     encoder = stream;
                 if (stream->width == 1920 && stream->height == 1080 &&
                         (usage[i] & GRALLOC_USAGE_HW_TEXTURE) &&
@@ -877,7 +975,10 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
                     preview = true;
             }
         }
-        if (jpeg && encoder && preview) {
+        if (jpeg && encoder && preview && jpeg->width == encoder->width &&
+                jpeg->height == encoder->height) {
+            if (jpeg->width == quark_uhd_jpeg::kFullHdWidth)
+                ALOGI("quark_hal3_fullhd_snapshot_reserved");
             video_snapshot = jpeg;
             uhd_snapshot_encoder = encoder;
             ALOGI("quark_hal3_uhd_snapshot_reserved");
@@ -929,6 +1030,8 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
     }
     if(backend_configuration_streams.empty())return android::BAD_VALUE;
     camera3_stream_configuration_t native_configuration=*configuration;
+    if (hd60_requested)
+        native_configuration.operation_mode = CAMERA3_STREAM_CONFIGURATION_NORMAL_MODE;
     native_configuration.num_streams=backend_configuration_streams.size();
     native_configuration.streams=backend_configuration_streams.data();
     if(preview_no_jpeg_v157)ALOGI(
@@ -963,7 +1066,14 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
                                                     QUARK_FRONT_VIDEO_SCOPE);
     if (c->front_facing)
         ALOGI("quark_hal3_front_sensor_scope active=%d", new_front_sensor_timing.active());
+    c->hd60_scope.reset();
+    quark_hd60::Scope new_hd60(hd60_requested, c->native->configure_streams);
+    if (hd60_requested && !new_hd60.active()) {
+        ALOGE("quark_hd60_scope_v2 init_failed");
+        return -ENODEV;
+    }
     int rc=c->native->configure_streams(c->backend,&native_configuration);
+    if (hd60_requested) ALOGI("quark_hd60_scope_v2 configure_result=%d", rc);
     if(stream_trace_v112<8)ALOGI("stream_flow_v112 configure_result streams=%u rc=%d",configuration->num_streams,rc);
     if(rc)return rc;
     // Retain old allocations through native reconfigure AND registration of the
@@ -1097,6 +1207,8 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
     if(uhd_snapshot_encoder)c->uhd_jpeg_worker=std::thread(uhd_jpeg_work,c);
     if(c->resume)c->resume();
     c->front_sensor_timing.swap(new_front_sensor_timing);
+    c->hd60_scope.swap(new_hd60);
+    if (c->hd60_scope.active()) ALOGI("quark_hal3_hd60_rom active");
     {
         std::lock_guard<std::mutex> guard(c->lock);
         if (preview_jpeg) {
@@ -1196,6 +1308,31 @@ inline int cancel_request(Context* c, camera3_capture_request_t* r,
     guard.lock();--c->cancel_callbacks;guard.unlock();c->wake.notify_all();
     return 0;
 }
+inline Hd60PreviewPair hd60_preview_pair(const camera3_capture_request_t& request,
+        const camera_metadata_t* metadata, bool rear_facade, bool enabled) {
+    Hd60PreviewPair pair;
+    if (!enabled || !rear_facade || request.num_output_buffers != 2 || !metadata)
+        return pair;
+    camera_metadata_ro_entry_t fps{};
+    if (find_camera_metadata_ro_entry(metadata, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &fps) ||
+            fps.type != TYPE_INT32 || fps.count != 2 || fps.data.i32[0] != 60 ||
+            fps.data.i32[1] != 60)
+        return pair;
+    for (unsigned i = 0; i < request.num_output_buffers; ++i) {
+        const auto* stream = request.output_buffers[i].stream;
+        if (!stream || stream->stream_type != CAMERA3_STREAM_OUTPUT ||
+                stream->format != HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED ||
+                stream->width != 1280 || stream->height != 720)
+            return {};
+        if (stream->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER)
+            pair.encoder = static_cast<int>(i);
+        else if (stream->usage & GRALLOC_USAGE_HW_TEXTURE)
+            pair.preview = static_cast<int>(i);
+    }
+    if (pair.encoder < 0 || pair.preview < 0) return {};
+    return pair;
+}
+
 inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
     using PublishFhdSubmission = void (*)(uint32_t, uint32_t, uint32_t);
     static const auto publish_fhd = []() -> PublishFhdSubmission {
@@ -1235,6 +1372,9 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
     if(c->drain_flush_enabled && c->flushing)return cancel_request(c,r,guard);
     if(!c->configured || c->closing || c->flushed || c->frames.count(r->frame_number)) return -EINVAL;
     if(c->facade && c->needs_settings && !r->settings && !c->last_settings)return -EINVAL;
+    const bool hd60_preview_enabled = c->hd60_scope.active();
+    frame->hd60 = hd60_preview_pair(*r, r->settings ? r->settings : c->last_settings,
+            c->facade && !c->front_facing, hd60_preview_enabled);
     const bool uhd_snapshot = c->uhd_snapshot_encoder &&
             r->num_output_buffers == 1 && r->output_buffers[0].stream == c->video_snapshot;
     if (uhd_snapshot && (c->needs_settings || !c->last_settings || c->uhd_jpeg_in_flight))
@@ -1308,7 +1448,13 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
         p->busy[slot]=true;
         frame->outputs.push_back(std::move(out));
         camera3_stream_buffer_t internal=b;internal.stream=p->backend_stream?p->backend_stream:p->stream;internal.buffer=&p->handles[slot];internal.acquire_fence=-1;internal.release_fence=-1;
-        buffers.push_back(internal);if(b.acquire_fence>=0) acquire_fences.push_back(b.acquire_fence);
+        if (static_cast<int>(i) != frame->hd60.preview) buffers.push_back(internal);
+        if (b.acquire_fence >= 0) acquire_fences.push_back(b.acquire_fence);
+    }
+    if (frame->hd60.preview >= 0) {
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true, std::memory_order_relaxed))
+            ALOGI("quark_hal3_hd60_preview_from_video active");
     }
     if(c->multi_pipe_ready_v66) {
         std::stable_sort(buffers.begin(),buffers.end(),[](const camera3_stream_buffer_t& a,const camera3_stream_buffer_t& b) {
@@ -1371,8 +1517,11 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
             if (!c->front_facing && (stream->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER)) {
                 if (stream->width == 1920 && stream->height == 1080)
                     submission.flags |= QUARK_HAL3_SUBMITTED_REAR_FHD_VIDEO;
-                else if (stream->width == 1280 && stream->height == 720)
+                else if (stream->width == 1280 && stream->height == 720) {
                     submission.flags |= QUARK_HAL3_SUBMITTED_REAR_HD_VIDEO;
+                    if (c->hd60_scope.active())
+                        submission.flags |= QUARK_HAL3_SUBMITTED_REAR_HD60;
+                }
             }
         }
         static const bool short_video_wait = [] {
@@ -1380,8 +1529,9 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
             return __system_property_get("debug.quark.hal3.video_deadline", value) == 1 &&
                     value[0] == '1';
         }();
-        const uint32_t direct_formats = short_video_wait ? QUARK_HAL3_SUBMITTED_REAR_VIDEO :
-                QUARK_HAL3_SUBMITTED_REAR_FHD_VIDEO;
+        const uint32_t direct_formats = QUARK_HAL3_SUBMITTED_REAR_HD60 |
+                (short_video_wait ? QUARK_HAL3_SUBMITTED_REAR_VIDEO :
+                        QUARK_HAL3_SUBMITTED_REAR_FHD_VIDEO);
         const bool direct = publish_fhd && (submission.flags & direct_formats) &&
                 !(submission.flags & QUARK_HAL3_SUBMITTED_STILL);
         if (direct) {
@@ -1688,6 +1838,7 @@ inline int drain_flush_v52(const camera3_device_t* d,Context* c) {
     // complete. Keep the configuration/backend alive; reset is not required.
     if(result==0 && !streams.empty() && !c->idle_flush_v64) {
         camera3_stream_configuration_t config{};config.num_streams=streams.size();config.streams=streams.data();
+        if (c->hd60_scope.active()) config.operation_mode = quark_hd60::kOperationMode;
         result=configure(d,&config);
     }
     guard.lock();
@@ -1861,6 +2012,7 @@ inline int close_backend(camera3_device_t* d) {
     const quark_front_scope::Signal front_stop(c->front_facing, QUARK_FRONT_AXI_SCOPE);
     const int result=c->backend && c->backend->common.close?c->backend->common.close(&c->backend->common):0;
     c->front_sensor_timing.reset();
+    c->hd60_scope.reset();
     c->photo_cds.reset();
     c->backend=nullptr;c->native=nullptr;
     if(result==0) {finish_close_errors_v53(c);return_pending_after_teardown_v50(c);}

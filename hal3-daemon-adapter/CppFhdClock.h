@@ -72,7 +72,8 @@ inline bool recording() {
     // The recorder and camera hold independent locks on the existing map.
     // A prepared encoder surface by itself never requests the clock.
     const char* path = std::getenv("QUARK_HAL3_REQUEST_MAP_PATH");
-    return path && recorderHeld(path) && quark_front_scope::held(path);
+    return quark_front_scope::held(QUARK_HD60_SCOPE) ||
+            (path && recorderHeld(path) && quark_front_scope::held(path));
 }
 
 struct Vote {

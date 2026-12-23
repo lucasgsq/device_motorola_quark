@@ -34,4 +34,5 @@ allow mm-qcamerad quark_hal3_request_map:file create_file_perms;
 
 type_transition mm-qcamerad camera_data_file:file quark_hal3_request_map "quark-hal3-front-axi.lock";
 type_transition mm-qcamerad camera_data_file:file quark_hal3_request_map "quark-hal3-front-video.lock";
+type_transition mm-qcamerad camera_data_file:file quark_hal3_request_map "quark-hal3-hd60.lock";
 allow mm-qcamerad quark_hal3_request_map:file lock;

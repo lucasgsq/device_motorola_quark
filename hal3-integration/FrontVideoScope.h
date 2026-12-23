@@ -2,6 +2,7 @@
 
 #define QUARK_FRONT_AXI_SCOPE "/data/cam/quark-hal3-front-axi.lock"
 #define QUARK_FRONT_VIDEO_SCOPE "/data/cam/quark-hal3-front-video.lock"
+#define QUARK_HD60_SCOPE "/data/cam/quark-hal3-hd60.lock"
 
 #ifdef __cplusplus
 #include <cerrno>

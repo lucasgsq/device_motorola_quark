@@ -507,8 +507,14 @@ void remember_requested_frame(void* event) {
         // Retry failed opens and attach to the shared map if the HAL created it first.
         static std::mutex map_mutex;
         static int map_fd = -1;
+        static bool hd60_epoch = false;
+        static bool map_permissions_ready = false;
         std::lock_guard<std::mutex> map_guard(map_mutex);
         if (entry.android_frame == 0) {
+            hd60_epoch = quark_front_scope::held(QUARK_HD60_SCOPE);
+            map_permissions_ready = false;
+            if (hd60_epoch)
+                __android_log_print(ANDROID_LOG_INFO, tag, "quark_hd60_request_map fast_permissions=1");
             if (map_fd >= 0) {
                 close(map_fd);
                 map_fd = -1;
@@ -526,8 +532,13 @@ void remember_requested_frame(void* event) {
                             O_CLOEXEC | O_NOFOLLOW,
                     0640);
         }
-        if (map_fd >= 0 && fchmod(map_fd, 0640) != 0) {
-            __android_log_print(ANDROID_LOG_ERROR, tag, "queue map chmod failed: %s", std::strerror(errno));
+        // Configure the descriptor before the first record and retry on
+        // failure. Reapplying the same mode on each HD60 request needlessly
+        // serializes file metadata updates in front of the native enqueue.
+        if (map_fd >= 0 && (!hd60_epoch || !map_permissions_ready)) {
+            map_permissions_ready = fchmod(map_fd, 0640) == 0;
+            if (!map_permissions_ready)
+                __android_log_print(ANDROID_LOG_ERROR, tag, "queue map chmod failed: %s", std::strerror(errno));
         }
         if (map_fd >= 0) {
             const uint32_t record[] = {0x51484d31u, entry.session, entry.sof, entry.android_frame};
@@ -766,6 +777,29 @@ extern "C" int iface_util_decide_cds_update(uintptr_t iface, uintptr_t id,
 namespace {
 using SensorProcess = int (*)(void*, unsigned, void*);
 std::atomic<SensorProcess> original_sensor_process{nullptr};
+// Sensor table layout verified against the Quark ARM32 sensor dispatcher.
+bool has_imx220_hd60_mode(const void* control) {
+    const auto read_pointer = [](const void* base, unsigned offset) {
+        const unsigned char* pointer = nullptr;
+        std::memcpy(&pointer, static_cast<const unsigned char*>(base) + offset,
+                sizeof(pointer));
+        return pointer;
+    };
+    const auto* sensor = read_pointer(control, 0);
+    const auto* library = sensor ? read_pointer(sensor, 4) : nullptr;
+    const auto* table = library ? read_pointer(library, 0x68) : nullptr;
+    if (!table || (word(table, 4) & 0xffffu) != 5u) return false;
+    const auto* modes = read_pointer(table, 0);
+    if (!modes) return false;
+    constexpr unsigned stride = 44;
+    const auto* hd = modes + 3 * stride;
+    return word(modes, 0) == (3936u << 16 | 5248u) &&
+            word(modes + 2 * stride, 0) == (1476u << 16 | 2624u) &&
+            word(hd, 0) == (738u << 16 | 1312u) &&
+            word(hd, 4) == (786u << 16 | 5904u) &&
+            word(hd, 8) == 294000000u && word(hd, 0x1c) == 2u;
+}
+
 int traced_sensor_process(void* control, unsigned event, void* data) {
     const auto real = original_sensor_process.load();
     if (!real) return -1;
@@ -1116,7 +1150,53 @@ if (event == 32 && control && data &&
         std::memcpy(static_cast<unsigned char*>(data) + 8,
                 &selector_mask_v172, sizeof(selector_mask_v172));
     }
+    // Test only while the 720p60 probe owns the camera.
+    unsigned char* hd60_state = nullptr;
+    uint32_t hd60_saved_version = 0, hd60_saved_hfr = 0;
+    float hd60_saved_request_fps = 0.0f;
+    if (event == 32 && control && data &&
+            quark_front_scope::held(QUARK_HD60_SCOPE)) {
+        const uint32_t width = word(data, 0);
+        const uint32_t height = word(data, 4);
+        const uint32_t mask = word(data, 8);
+        if (width == 1280 && height == 720 && mask == 0x12u &&
+                has_imx220_hd60_mode(control)) {
+            std::memcpy(&hd60_state, static_cast<unsigned char*>(control) + 4,
+                    sizeof(hd60_state));
+            if (hd60_state) {
+                hd60_saved_version = word(hd60_state, 0x12c);
+                hd60_saved_hfr = word(hd60_state, 0x70);
+                if ((hd60_saved_version == 1 || hd60_saved_version == 3) &&
+                        hd60_saved_hfr == 0) {
+                    std::memcpy(&hd60_saved_request_fps, hd60_state + 0x34,
+                            sizeof(hd60_saved_request_fps));
+                    const float requested_fps = 60.0f;
+                    const uint32_t hfr_60 = 1;  // CAM_HFR_MODE_60FPS
+                    const uint32_t legacy_selector = 1;
+                    std::memcpy(hd60_state + 0x34, &requested_fps, sizeof(requested_fps));
+                    std::memcpy(hd60_state + 0x70, &hfr_60, sizeof(hfr_60));
+                    std::memcpy(hd60_state + 0x12c, &legacy_selector, sizeof(legacy_selector));
+                } else {
+                    hd60_state = nullptr;
+                }
+            }
+        }
+        __android_log_print(ANDROID_LOG_INFO, tag,
+                "quark_hd60_selector request=%ux%u mask=%#x applied=%d",
+                width, height, mask, hd60_state != nullptr);
+    }
     const int rc = real(control, event, data);
+    if (hd60_state) {
+        std::memcpy(hd60_state + 0x34, &hd60_saved_request_fps,
+                sizeof(hd60_saved_request_fps));
+        std::memcpy(hd60_state + 0x70, &hd60_saved_hfr, sizeof(hd60_saved_hfr));
+        std::memcpy(hd60_state + 0x12c, &hd60_saved_version, sizeof(hd60_saved_version));
+        float mode_fps = 0.0f;
+        std::memcpy(&mode_fps, hd60_state + 0x38, sizeof(mode_fps));
+        __android_log_print(ANDROID_LOG_INFO, tag,
+                "quark_hd60_selector result=%d mode=%u mode_fps=%.2f",
+                rc, word(hd60_state, 0x44), static_cast<double>(mode_fps));
+    }
     if (photo_preview_geometry_v172) {
         void* state_v172 = nullptr;
         std::memcpy(&state_v172, static_cast<unsigned char*>(control) + 4,
