@@ -50,6 +50,6 @@ LOCAL_INIT_RC := android.hardware.power-service.quark.rc
 LOCAL_MODULE_TAGS := optional
 LOCAL_CFLAGS += -Wno-unused-parameter -Wno-unused-variable
 LOCAL_VENDOR_MODULE := true
-LOCAL_VINTF_FRAGMENTS := power.xml
+LOCAL_VINTF_FRAGMENTS := power-quark.xml
 
 include $(BUILD_EXECUTABLE)
