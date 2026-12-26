@@ -182,14 +182,10 @@ PRODUCT_COPY_FILES += \
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/hacks/hdrhax:$(TARGET_COPY_OUT_VENDOR)/etc/hdrhax
 
-# Charger
+# Charger uses the common LineageOS animation.
 PRODUCT_PACKAGES += \
     charger \
-    charger_res_images \
-    animation \
-    battery_fail \
-    battery_scale \
-    font_log
+    charger_res_images
 
 # LineageActions
 PRODUCT_PACKAGES += \
