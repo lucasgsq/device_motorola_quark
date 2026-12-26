@@ -9,6 +9,7 @@
 #include "../hal3-integration/FrontVideoScope.h"
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -138,6 +139,33 @@ int main(void) {
         if (fchmod(fd, 0640) < 0)
             REPORT("Cannot set HAL3 front scope permissions: %s", strerror(errno));
         close(fd);
+    }
+    // The two camera processes exchange a bounded exposure command here.
+    int exposure = open("/data/cam/quark-hal3-fhd60.ae", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0660);
+    if (exposure >= 0) {
+        fchmod(exposure, 0660);
+        unsigned previous = 0;
+        if (pread(exposure, &previous, sizeof(previous), 4) == sizeof(previous) &&
+                previous > 0 && previous < 7019) {
+            FILE *bw = fopen("/sys/devices/qcom,cpubw.35/devfreq/qcom,cpubw.35/min_freq", "r");
+            unsigned current = 0;
+            if (bw) {
+                if (fscanf(bw, "%u", &current) != 1) current = 0;
+                fclose(bw);
+            }
+            if (current == 7019) {
+                bw = fopen("/sys/devices/qcom,cpubw.35/devfreq/qcom,cpubw.35/min_freq", "w");
+                if (bw) {
+                    fprintf(bw, "%u\n", previous);
+                    fclose(bw);
+                }
+            }
+        }
+        if (flock(exposure, LOCK_EX | LOCK_NB) == 0) {
+            const unsigned clear[2] = {0, 0};
+            pwrite(exposure, clear, sizeof(clear), 0);
+        }
+        close(exposure);
     }
     const struct { const char *key; const char *value; } flags[] = {
         {"QUARK_HAL3_DAEMON_ADAPTER_TEST", "1"},

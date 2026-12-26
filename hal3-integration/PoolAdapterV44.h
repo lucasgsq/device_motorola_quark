@@ -1,6 +1,7 @@
 #include "StillRequestMetadata.h"
 #include "FrontVideoScope.h"
 #include "Hd60Scope.h"
+#include "FullHd60Session.h"
 #include "PhotoCdsScope.h"
 #pragma once
 // Opt-in bridge prototype, still API 3.0. One configuration per open.
@@ -51,7 +52,7 @@ struct Hd60PreviewPair {
     int encoder = -1;
     int preview = -1;
 };
-struct Frame { Hd60PreviewPair hd60; uint32_t number=0; unsigned remaining=0; std::vector<Output> outputs; std::atomic<bool> request_failed{false}; std::chrono::steady_clock::time_point submitted,native_started{},native_returned{}; bool native_started_valid=false,native_returned_valid=false; unsigned result_callbacks=0,callbacks_during_native=0; };
+struct Frame { Hd60PreviewPair hd60; bool meter_fullhd60_luma = false; uint32_t number=0; unsigned remaining=0; std::vector<Output> outputs; std::atomic<bool> request_failed{false}; std::chrono::steady_clock::time_point submitted,native_started{},native_returned{}; bool native_started_valid=false,native_returned_valid=false; unsigned result_callbacks=0,callbacks_during_native=0; };
 struct Pool;
 struct Job {
     std::shared_ptr<Frame> frame;
@@ -87,6 +88,11 @@ struct Context {
     bool front_facing = false;
     quark_front_scope::Signal front_sensor_timing;
     quark_hd60::Scope hd60_scope;
+    unsigned high_rate_operation_mode = 0;
+    quark_fhd60::ExposureSession fhd60_sensor;
+    quark_fullhd60_ae::Exposure fullhd60_exposure;
+    std::atomic<uint32_t> fullhd60_luma_sample{0};
+    unsigned fullhd60_warmup = 0;
     quark_front_scope::Signal cpp_fhd_recording;
     quark_photo_cds::Signal photo_cds;
     bool rear_photo_session = false;
@@ -289,13 +295,20 @@ inline void deliver(Context* c,Pool* pool,const Job& job,bool copy,
                     ALOGI("quark_hal3_uhd_snapshot_result frame=%u good=%d",
                             job.frame->number,good);
                 } else {
-                    good=quark_copy_blob_v42(source,target);
+                    good=quark_copy_blob_v42(source,target,output.jpeg_orientation);
                 }
             }
-        } else good=quark_copy_yuv_v40(borrowed_source ? borrowed_source : source->handle,
-                    output.imported.get()?output.imported->handle:output.external,
-                    pool->stream->width,pool->stream->height,job.frame->number,
-                    mapped_input, job.preview_pool || deferred);
+        } else {
+            unsigned luma = 0;
+            const bool meter = job.frame->meter_fullhd60_luma && !deferred;
+            good = quark_copy_yuv_v40(borrowed_source ? borrowed_source : source->handle,
+                    output.imported.get() ? output.imported->handle : output.external,
+                    pool->stream->width, pool->stream->height, job.frame->number,
+                    mapped_input, job.preview_pool || deferred, meter ? &luma : nullptr);
+            if (good && meter)
+                c->fullhd60_luma_sample.store(quark_fullhd60_ae::pack_sample(job.frame->number, luma),
+                        std::memory_order_release);
+        }
     } else good=false;
     if(copy && job.good && !output.video_source) {
         pool->copy_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-copy_begin).count();
@@ -761,15 +774,19 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
         usage.push_back(s->usage);
     }
     if(c->three_streams_v65 && (processed_streams>2 || stall_streams>1))return -EINVAL;
-    const bool hd60_requested = configuration->operation_mode == quark_hd60::kOperationMode;
+    const bool fullhd60_requested = configuration->operation_mode == quark_fhd60::kMode;
+    const bool hd60_requested = fullhd60_requested ||
+            configuration->operation_mode == quark_hd60::kOperationMode;
     if (hd60_requested) {
+        const unsigned width = fullhd60_requested ? 1920 : 1280;
+        const unsigned height = fullhd60_requested ? 1080 : 720;
         if (!c->facade || c->front_facing || configuration->num_streams != 2)
             return -EINVAL;
         unsigned encoders = 0;
         for (unsigned i = 0; i < configuration->num_streams; ++i) {
             const auto* stream = configuration->streams[i];
             if (stream->format != HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED ||
-                    stream->width != 1280 || stream->height != 720)
+                    stream->width != width || stream->height != height)
                 return -EINVAL;
             encoders += (usage[i] & GRALLOC_USAGE_HW_VIDEO_ENCODER) != 0;
         }
@@ -1067,7 +1084,11 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
     if (c->front_facing)
         ALOGI("quark_hal3_front_sensor_scope active=%d", new_front_sensor_timing.active());
     c->hd60_scope.reset();
-    quark_hd60::Scope new_hd60(hd60_requested, c->native->configure_streams);
+    c->fhd60_sensor.reset();
+    quark_fhd60::ExposureSession sensor;
+    if (fullhd60_requested && !sensor.start()) return -ENODEV;
+    quark_hd60::Scope new_hd60(hd60_requested, c->native->configure_streams,
+            fullhd60_requested ? 2u : 1u);
     if (hd60_requested && !new_hd60.active()) {
         ALOGE("quark_hd60_scope_v2 init_failed");
         return -ENODEV;
@@ -1104,6 +1125,8 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
         // Advertise that producer requirement; keep JPEG outside this experiment.
         if(c->consumer_usage_bridge && !blob)s->usage|=GRALLOC_USAGE_SW_WRITE_OFTEN;
         if(blob && !c->jpeg_capacity) return -EINVAL;
+        const bool encoder = (s->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER) != 0;
+        const unsigned count = blob ? 1 : (fullhd60_requested ? 9 : 7);
         bool retained=false;
         {
             std::lock_guard<std::mutex> guard(c->lock);
@@ -1113,6 +1136,7 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
                 // A changed geometry on the same retained channel needs a new
                 // stream object/channel, not reinterpretation of the old pool.
                 if(previous->width!=s->width || previous->height!=s->height || previous->format!=s->format)return -EINVAL;
+                if (previous->buffers.size() != count) continue;
                 s->max_buffers=previous->buffers.size();
                 c->pools.push_back(std::move(previous));retained=true;break;
             }
@@ -1123,7 +1147,10 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
         }
         std::unique_ptr<Pool> p(new Pool);p->stream=s;p->backend_stream=backend_stream;
         p->width=s->width;p->height=s->height;p->format=s->format;p->channel=s->priv;
-        const unsigned count=blob?1:7;
+        if (fullhd60_requested && !blob) {
+            ALOGI("quark_hal3_fullhd60_buffers count=%u encoder=%d",
+                    count, encoder);
+        }
         uint64_t allocation_usage=s->usage;
         if (texture_route[i]) {
             // Only the internally allocated buffers are registered with the
@@ -1208,6 +1235,13 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
     if(c->resume)c->resume();
     c->front_sensor_timing.swap(new_front_sensor_timing);
     c->hd60_scope.swap(new_hd60);
+    c->fhd60_sensor.swap(sensor);
+    c->fullhd60_exposure = {};
+    c->fullhd60_warmup = 0;
+    c->fullhd60_luma_sample.store(0, std::memory_order_relaxed);
+    c->high_rate_operation_mode = c->hd60_scope.active() ? configuration->operation_mode : 0;
+    if (fullhd60_requested && c->hd60_scope.active())
+        ALOGI("quark_hal3_fullhd60_preview_session active");
     if (c->hd60_scope.active()) ALOGI("quark_hal3_hd60_rom active");
     {
         std::lock_guard<std::mutex> guard(c->lock);
@@ -1309,20 +1343,23 @@ inline int cancel_request(Context* c, camera3_capture_request_t* r,
     return 0;
 }
 inline Hd60PreviewPair hd60_preview_pair(const camera3_capture_request_t& request,
-        const camera_metadata_t* metadata, bool rear_facade, bool enabled) {
+        const camera_metadata_t* metadata, bool rear_facade, unsigned operation_mode) {
     Hd60PreviewPair pair;
-    if (!enabled || !rear_facade || request.num_output_buffers != 2 || !metadata)
+    if (!operation_mode || !rear_facade || request.num_output_buffers != 2 || !metadata)
         return pair;
     camera_metadata_ro_entry_t fps{};
     if (find_camera_metadata_ro_entry(metadata, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &fps) ||
             fps.type != TYPE_INT32 || fps.count != 2 || fps.data.i32[0] != 60 ||
             fps.data.i32[1] != 60)
         return pair;
+    const bool fullhd = operation_mode != quark_hd60::kOperationMode;
+    const unsigned width = fullhd ? 1920 : 1280;
+    const unsigned height = fullhd ? 1080 : 720;
     for (unsigned i = 0; i < request.num_output_buffers; ++i) {
         const auto* stream = request.output_buffers[i].stream;
         if (!stream || stream->stream_type != CAMERA3_STREAM_OUTPUT ||
                 stream->format != HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED ||
-                stream->width != 1280 || stream->height != 720)
+                stream->width != width || stream->height != height)
             return {};
         if (stream->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER)
             pair.encoder = static_cast<int>(i);
@@ -1372,9 +1409,9 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
     if(c->drain_flush_enabled && c->flushing)return cancel_request(c,r,guard);
     if(!c->configured || c->closing || c->flushed || c->frames.count(r->frame_number)) return -EINVAL;
     if(c->facade && c->needs_settings && !r->settings && !c->last_settings)return -EINVAL;
-    const bool hd60_preview_enabled = c->hd60_scope.active();
+    const unsigned high_rate_mode = c->hd60_scope.active() ? c->high_rate_operation_mode : 0;
     frame->hd60 = hd60_preview_pair(*r, r->settings ? r->settings : c->last_settings,
-            c->facade && !c->front_facing, hd60_preview_enabled);
+            c->facade && !c->front_facing, high_rate_mode);
     const bool uhd_snapshot = c->uhd_snapshot_encoder &&
             r->num_output_buffers == 1 && r->output_buffers[0].stream == c->video_snapshot;
     if (uhd_snapshot && (c->needs_settings || !c->last_settings || c->uhd_jpeg_in_flight))
@@ -1441,9 +1478,19 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
             if (r->settings && find_camera_metadata_ro_entry(r->settings,
                         ANDROID_JPEG_QUALITY,&field)==0 && field.count)
                 out.jpeg_quality=std::max(1,std::min(100,static_cast<int>(field.data.u8[0])));
-            if (r->settings && find_camera_metadata_ro_entry(r->settings,
-                        ANDROID_JPEG_ORIENTATION,&field)==0 && field.count)
-                out.jpeg_orientation=field.data.i32[0];
+        }
+        // Apply the requested EXIF orientation on the JPEG paths that clear
+        // rotation in the legacy encoder, and on video snapshots.
+        if (b.stream->format == HAL_PIXEL_FORMAT_BLOB &&
+                (uhd_snapshot ||
+                 (c->front_facing && b.stream->width == 1920 && b.stream->height == 1080) ||
+                 (!c->front_facing && b.stream->width == 5248 && b.stream->height == 3936))) {
+            const auto* settings = r->settings ? r->settings : c->last_settings;
+            camera_metadata_ro_entry_t orientation{};
+            if (settings && find_camera_metadata_ro_entry(settings,
+                        ANDROID_JPEG_ORIENTATION, &orientation) == 0 &&
+                        orientation.type == TYPE_INT32 && orientation.count == 1)
+                out.jpeg_orientation = orientation.data.i32[0];
         }
         p->busy[slot]=true;
         frame->outputs.push_back(std::move(out));
@@ -1524,6 +1571,9 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
                 }
             }
         }
+        if (high_rate_mode == quark_fhd60::kMode &&
+                (submission.flags & QUARK_HAL3_SUBMITTED_REAR_FHD_VIDEO))
+            submission.flags |= QUARK_HAL3_SUBMITTED_REAR_FHD60;
         static const bool short_video_wait = [] {
             char value[PROP_VALUE_MAX] = {};
             return __system_property_get("debug.quark.hal3.video_deadline", value) == 1 &&
@@ -1609,6 +1659,47 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
         r->frame_number,requested_fps_min,requested_fps_max,static_cast<unsigned>(requested_ae_mode),
         static_cast<long long>(requested_exposure_ns),static_cast<long long>(requested_frame_duration_ns),
         native.settings!=nullptr);
+    std::unique_ptr<camera_metadata_t, decltype(&free_camera_metadata)> manual_settings(
+            nullptr, free_camera_metadata);
+    auto next_exposure = c->fullhd60_exposure;
+    bool send_exposure = false;
+    if (c->fhd60_sensor.active() && fhd_recording && !other_capture) {
+        frame->meter_fullhd60_luma = r->frame_number % quark_fullhd60_ae::kUpdateInterval == 45;
+        const auto* settings = r->settings ? r->settings : c->last_settings;
+        camera_metadata_ro_entry_t ae{};
+        camera_metadata_ro_entry_t lock{};
+        const bool locked = settings && find_camera_metadata_ro_entry(settings,
+                ANDROID_CONTROL_AE_LOCK, &lock) == 0 && lock.count == 1 && lock.data.u8[0];
+        if (settings && find_camera_metadata_ro_entry(settings, ANDROID_CONTROL_AE_MODE, &ae) == 0 &&
+                ae.count == 1 && ae.data.u8[0] == ANDROID_CONTROL_AE_MODE_ON &&
+                ++c->fullhd60_warmup > quark_fhd60::kNativeWarmupFrames) {
+            next_exposure = quark_fullhd60_ae::next_exposure(c->fullhd60_exposure, r->frame_number,
+                    c->fullhd60_luma_sample.load(std::memory_order_acquire), locked);
+            send_exposure = !c->fullhd60_exposure.active ||
+                    next_exposure.changed_at != c->fullhd60_exposure.changed_at;
+            if (send_exposure || native.settings) {
+                manual_settings.reset(allocate_camera_metadata(get_camera_metadata_entry_count(settings) + 4,
+                        get_camera_metadata_data_count(settings) + 32));
+                auto* metadata = manual_settings.get();
+                const auto set = [metadata](uint32_t tag, const void* value) {
+                    camera_metadata_entry_t field{};
+                    return find_camera_metadata_entry(metadata, tag, &field) == 0 ?
+                            update_camera_metadata_entry(metadata, field.index, value, 1, nullptr) :
+                            add_camera_metadata_entry(metadata, tag, value, 1);
+                };
+                const uint8_t off = 0;
+                if (metadata && append_camera_metadata(metadata, settings) == 0 &&
+                        set(ANDROID_CONTROL_AE_MODE, &off) == 0 && set(ANDROID_CONTROL_MODE, &off) == 0 &&
+                        set(ANDROID_SENSOR_EXPOSURE_TIME, &next_exposure.time_ns) == 0 &&
+                        set(ANDROID_SENSOR_SENSITIVITY, &next_exposure.gain) == 0) {
+                    native.settings = metadata;
+                    requested_ae_mode = ANDROID_CONTROL_AE_MODE_OFF;
+                } else {
+                    send_exposure = false;
+                }
+            }
+        }
+    }
     const camera_metadata_t* original_settings_v152=native.settings;
     camera_metadata_t* sanitized_settings_v152=nullptr;
     if(native.settings && requested_ae_mode!=ANDROID_CONTROL_AE_MODE_OFF &&
@@ -1792,6 +1883,9 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
     if(request_trace<48)ALOGI(
         "frame_flow_v104 return frame=%u rc=%d\n",r->frame_number,rc);
     guard.lock();--c->processing;
+    if (!rc && send_exposure && c->fhd60_sensor.send(r->frame_number,
+            next_exposure.time_ns, next_exposure.gain))
+        c->fullhd60_exposure = next_exposure;
     if (rc && uhd_snapshot) c->uhd_jpeg_in_flight=false;
     if(rc) {
         c->cpp_fhd_recording.reset();
@@ -1838,7 +1932,7 @@ inline int drain_flush_v52(const camera3_device_t* d,Context* c) {
     // complete. Keep the configuration/backend alive; reset is not required.
     if(result==0 && !streams.empty() && !c->idle_flush_v64) {
         camera3_stream_configuration_t config{};config.num_streams=streams.size();config.streams=streams.data();
-        if (c->hd60_scope.active()) config.operation_mode = quark_hd60::kOperationMode;
+        if (c->hd60_scope.active()) config.operation_mode = c->high_rate_operation_mode;
         result=configure(d,&config);
     }
     guard.lock();
@@ -2013,6 +2107,7 @@ inline int close_backend(camera3_device_t* d) {
     const int result=c->backend && c->backend->common.close?c->backend->common.close(&c->backend->common):0;
     c->front_sensor_timing.reset();
     c->hd60_scope.reset();
+    c->fhd60_sensor.reset();
     c->photo_cds.reset();
     c->backend=nullptr;c->native=nullptr;
     if(result==0) {finish_close_errors_v53(c);return_pending_after_teardown_v50(c);}

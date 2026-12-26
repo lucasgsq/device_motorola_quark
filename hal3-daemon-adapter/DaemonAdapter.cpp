@@ -28,6 +28,7 @@
 #include "NativeLockRawV71.h"
 #include "NativeLockFieldsV72.h"
 #include "SensorRegistersAudit.h"
+#include "FullHd60Sensor.h"
 namespace {bool af_lifetime_enabled_v64();void af_lifetime_trace_v64(const char* event);}
 
 namespace {
@@ -75,7 +76,9 @@ extern "C" int ioctl(int fd, int request, ...) {
 
     const int result = quark_cpp_fhd::handles(static_cast<uint32_t>(request))
             ? quark_cpp_fhd::ioctl(real, fd, request, argument, report_cpp_fhd_clock)
-            : quark_front_vfe::ioctl(real, fd, request, argument);
+            : (static_cast<unsigned>(request) == quark_fhd60::kSensorIoctl ?
+                    quark_fhd60::sensorIoctl(real, fd, request, argument) :
+                    quark_front_vfe::ioctl(real, fd, request, argument));
     const int saved_errno = errno;
     quark_sensor_audit::observe(fd, request, argument, result);
     static std::atomic<unsigned> enqueue_trace_v186{0};
@@ -803,6 +806,9 @@ bool has_imx220_hd60_mode(const void* control) {
 int traced_sensor_process(void* control, unsigned event, void* data) {
     const auto real = original_sensor_process.load();
     if (!real) return -1;
+    if (event == 32 && control && !quark_fhd60::selectSensor(control, event, has_imx220_hd60_mode(control)))
+        return -ENODEV;
+    // Exposure timing is fixed inside the profile-specific sensor callback.
     static std::atomic<unsigned> selector_payload_probe_v162{0};
     if ((event == 33 || event == 35 || event == 61) && data &&
             selector_payload_probe_v162.fetch_add(1) < 48) {

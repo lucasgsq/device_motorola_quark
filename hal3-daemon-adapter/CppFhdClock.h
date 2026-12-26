@@ -1,11 +1,14 @@
 #pragma once
 
 #include "../hal3-integration/FrontVideoScope.h"
+#include "../hal3-integration/FullHd60Session.h"
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <dlfcn.h>
+#include <android/log.h>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -76,6 +79,29 @@ inline bool recording() {
             (path && recorderHeld(path) && quark_front_scope::held(path));
 }
 
+inline void renewHighRateCpuVote() {
+    // Called with the CPP state locked. Use the stock Quick profile resource
+    // during a high-rate camera session, with a short daemon-side expiry.
+    static auto nextCheck = std::chrono::steady_clock::time_point{};
+    static int handle = 0;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < nextCheck) return;
+    nextCheck = now + std::chrono::milliseconds(500);
+    if (!quark_front_scope::held(QUARK_HD60_SCOPE)) {
+        handle = 0;
+        return;
+    }
+    using Acquire = int (*)(int, int, int*, int);
+    static void* const library = dlopen("/vendor/lib/libqc-opt.so", RTLD_NOW | RTLD_LOCAL);
+    static auto acquire = library ? reinterpret_cast<Acquire>(dlsym(library, "perf_lock_acq")) : nullptr;
+    if (!acquire) return;
+    int minimumCpus = 0x703;  // CPUS_ONLINE_MIN_3 in the Quark Power HAL.
+    const int nextHandle = acquire(handle, 1150, &minimumCpus, 1);
+    if (handle == 0 && nextHandle > 0)
+        __android_log_print(ANDROID_LOG_INFO, "QuarkCamera", "quark_hfr_cpu_vote active");
+    handle = nextHandle > 0 ? nextHandle : 0;
+}
+
 struct Vote {
     uint32_t id = 0;
     Clock native{};
@@ -101,7 +127,7 @@ inline State& state() {
 
 inline void update(Ioctl real, int fd, Vote& vote, bool promote, Report report) {
     auto settings = vote.native;
-    if (promote) settings.rate = kNominalRate;
+    if (promote) settings.rate = quark_front_scope::held(QUARK_FHD60_MAILBOX) ? 320000000 : kNominalRate;
     Control envelope{vote.id, sizeof(settings), 0, &settings};
     const int result = real(fd, static_cast<int>(kSetClock), &envelope);
     if (!result) vote.promoted = promote;
@@ -198,9 +224,13 @@ inline int ioctl(Ioctl real, int fd, int request, void* argument, Report report)
         return result;
     }
 
+    if (command == kConfigureFrame && control.length == kFrameSize && control.data)
+        renewHighRateCpuVote();
     if (command == kDetach || command == kDequeueStream) {
-        if (vote.promoted && vote.native.rate == kLowRate) update(real, fd, vote, false, report);
-    } else if (control.length == kFrameSize && control.data && vote.native.rate == kLowRate) {
+        if (vote.promoted) update(real, fd, vote, false, report);
+    } else if (control.length == kFrameSize && control.data &&
+            (vote.native.rate == kLowRate || (vote.native.rate == kNominalRate &&
+                    quark_front_scope::held(QUARK_FHD60_MAILBOX)))) {
         const bool active = recording();
         if (!active) vote.defer = false;
         if (active) vote.lastFrame = std::chrono::steady_clock::now();

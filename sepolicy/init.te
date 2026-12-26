@@ -143,3 +143,5 @@ allow init proc_filesystems:file { getattr setattr };
 allow init system_file:file mounton;
 
 allow init proc_swap:file write;
+
+allow init quark_fhd60_bandwidth:file { getattr setattr };

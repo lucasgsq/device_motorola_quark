@@ -54,3 +54,5 @@ genfscon sysfs /devices/qcom,cpubw.35/devfreq/qcom,cpubw.35/governor u:object_r:
 # User-selectable charging controls on the Quark charger.
 genfscon sysfs /devices/f9925000.i2c/i2c-0/0-001c/charge_limit u:object_r:quark_charge_control:s0
 genfscon sysfs /devices/f9925000.i2c/i2c-0/0-001c/usb_charge_mode u:object_r:quark_charge_control:s0
+
+genfscon sysfs /devices/qcom,cpubw.35/devfreq/qcom,cpubw.35/min_freq u:object_r:quark_fhd60_bandwidth:s0

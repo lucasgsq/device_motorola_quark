@@ -62,11 +62,11 @@ inline unsigned* queueState(ConfigureStreams configure_streams) {
 class Scope {
 public:
     Scope() = default;
-    Scope(bool enabled, ConfigureStreams configure_streams) : signal_(enabled, QUARK_HD60_SCOPE) {
+    Scope(bool enabled, ConfigureStreams configure_streams, unsigned queue = 1) : signal_(enabled, QUARK_HD60_SCOPE) {
         if (!signal_.active()) return;
         state_ = queueState(configure_streams);
         if (state_)
-            __atomic_store_n(state_, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(state_, queue, __ATOMIC_RELEASE);
         else
             signal_.reset();
     }

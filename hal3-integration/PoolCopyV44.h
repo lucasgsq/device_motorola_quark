@@ -1,4 +1,5 @@
 #pragma once
+#include "FullHd60LumaExposure.h"
 #include <hardware/camera3.h>
 #include "JpegOrientation.h"
 #include <hardware/gralloc.h>
@@ -108,7 +109,8 @@ inline void quark_audit_yuv(unsigned frame, const char* stage, const android_ycb
 
 inline bool quark_copy_yuv_v40(buffer_handle_t source, buffer_handle_t target,
         unsigned width, unsigned height, uint32_t frame_number = UINT32_MAX,
-        const android_ycbcr* locked_input = nullptr, bool paired_hd60 = false) {
+        const android_ycbcr* locked_input = nullptr, bool paired_hd60 = false,
+        unsigned* exposure_luma = nullptr) {
     if (!source || !target || !width || !height || width > 5248 || height > 3936 ||
             width % 2 || height % 2 || source == target) return false;
     static std::atomic<unsigned> pixel_audit_sequence{0};
@@ -152,6 +154,9 @@ inline bool quark_copy_yuv_v40(buffer_handle_t source, buffer_handle_t target,
                 plane.cstride >= (width / 2 - 1) * plane.chroma_step + 1;
     };
     const bool ok = valid(input) && valid(output);
+    if (ok && exposure_luma)
+        *exposure_luma = quark_fullhd60_ae::sample_luma(
+                static_cast<const uint8_t*>(input.y), input.ystride, width, height);
     if (sample && valid(input)) quark_audit_yuv(frame_number, "source", input, width, height);
     static std::atomic<unsigned> yuv_layout_trace_v227{0};
     const unsigned yuv_layout_index_v227 =

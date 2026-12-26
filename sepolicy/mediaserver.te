@@ -40,3 +40,6 @@ type quark_hal3_request_map, file_type, data_file_type, core_data_file_type;
 allow mediaserver quark_hal3_request_map:file { getattr open read };
 
 allow mediaserver quark_hal3_request_map:file lock;
+
+type quark_fhd60_ae_file, file_type, data_file_type, core_data_file_type;
+allow mediaserver quark_fhd60_ae_file:file { getattr open read write lock };

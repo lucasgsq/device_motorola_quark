@@ -53,3 +53,7 @@ on post-fs-data
 on post-fs-data
     restorecon_recursive /data/rfs
     restorecon_recursive /data/hlos_rfs
+
+on boot
+    chown camera camera /sys/devices/qcom,cpubw.35/devfreq/qcom,cpubw.35/min_freq
+    chmod 0660 /sys/devices/qcom,cpubw.35/devfreq/qcom,cpubw.35/min_freq

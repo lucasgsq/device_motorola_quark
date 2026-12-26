@@ -453,8 +453,11 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                 const bool rear_hd60 = have_submitted_frame_v215 &&
                         (submission.flags & QUARK_HAL3_SUBMITTED_REAR_HD60) &&
                         !(submission.flags & QUARK_HAL3_SUBMITTED_STILL);
-                const unsigned map_attempts = (fast_video || rear_hd60) ? 2u :
-                        (rear_fhd_video ? 3u : 16u);
+                const bool restrict_fullhd60_retries = rear_fhd_video &&
+                        !rear_hd60 && (submission.flags & QUARK_HAL3_SUBMITTED_REAR_FHD60);
+                const bool rear_fhd30_startup = rear_fhd_video && !rear_hd60 && !restrict_fullhd60_retries &&
+                        !backend_first_frame && submitted_frame_v215 <= 4;
+                uint32_t rear_fhd30_startup_session = 0;
                 if (rear_hd60) {
                     static std::atomic<bool> reported_hd60{false};
                     if (!reported_hd60.exchange(true, std::memory_order_relaxed))
@@ -483,6 +486,22 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                 static uint32_t metadata_submitted_queue_sensor_v215 = 0;
                 static uint32_t metadata_submitted_queue_first_frame = 0;
 
+                bool fullhd60_queue_ready = false;
+                if (restrict_fullhd60_retries) {
+                    std::lock_guard<std::mutex> guard(metadata_submitted_queue_mutex_v215);
+                    fullhd60_queue_ready = metadata_submitted_queue_started_v215 &&
+                            metadata_submitted_queue_first_frame == backend_first_frame &&
+                            static_cast<int32_t>(sensor_frame -
+                                    metadata_submitted_queue_sensor_v215) >= 0;
+                }
+                const unsigned map_attempts = fullhd60_queue_ready ? 1u :
+                        ((fast_video || rear_hd60) ? 2u : (rear_fhd_video ? 3u : 16u));
+                if (fullhd60_queue_ready) {
+                    static std::atomic<bool> reported{false};
+                    if (!reported.exchange(true, std::memory_order_relaxed))
+                        ALOGI("quark_hal3_fullhd60_metadata_no_retry active");
+                }
+
                 static unsigned hd60_metadata_waits = 0;
                 const bool hd60_exact = rear_hd60;
                 bool check_hd60_request = false;
@@ -498,7 +517,9 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                     hd60_request = metadata_submitted_queue_emitted_v215 + 1;
                     check_hd60_request &= static_cast<int32_t>(submitted_frame_v215 - hd60_request) >= 0;
                 }
-                const auto observe_hd60_request = [&](const uint32_t* record) {
+                const auto observe_request = [&](const uint32_t* record) {
+                    if (rear_fhd30_startup && record[3] == 0 && record[2] <= 1)
+                        rear_fhd30_startup_session = record[1];
                     if (check_hd60_request && record[1] == hd60_session && record[3] == hd60_request) {
                         hd60_scheduled_sof = record[2];
                         hd60_have_scheduled_sof = true;
@@ -553,7 +574,7 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                             if (record[0] != 0x51484d31u ||
                                     !belongs_to_backend(record[3]))
                                 continue;
-                            observe_hd60_request(record);
+                            observe_request(record);
                             if (!newest_mapped_session_v210 ||
                                     record[2] > newest_mapped_sensor_v206) {
                                 newest_mapped_sensor_v206 = record[2];
@@ -576,7 +597,7 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                             if (record[0] != 0x51484d31u ||
                                     !belongs_to_backend(record[3]))
                                 continue;
-                            observe_hd60_request(record);
+                            observe_request(record);
                             if (!newest_mapped_session_v210 ||
                                     record[2] > newest_mapped_sensor_v206) {
                                 newest_mapped_sensor_v206 = record[2];
@@ -675,10 +696,16 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
 
                     metadata_submitted_queue_first_frame = backend_first_frame;
                     if (!metadata_submitted_queue_started_v215) {
-                        // Reconfiguration retains Android frame numbering but resets
-                        // sensor SOF. Seed from the newest submitted request in this
-                        // backend when extrapolation would predict a future request.
-                        if (backend_first_frame && have_submitted_frame_v215 &&
+                        // A new FHD30 session can see metadata one SOF after each
+                        // mapped request. If every extrapolation points past the
+                        // last submission, seed from the latest confirmed map entry
+                        // in the epoch that began at Android frame zero.
+                        const bool seed_rear_fhd30 = rear_fhd30_startup &&
+                                rear_fhd30_startup_session != 0 &&
+                                rear_fhd30_startup_session == newest_mapped_session_v210 &&
+                                newest_mapped_sensor_v206 != 0 && newest_mapped_android_v210 != 0;
+                        // Keep the same bounded reseeding for later configurations.
+                        if ((backend_first_frame || seed_rear_fhd30) && have_submitted_frame_v215 &&
                                 !(submission.flags & QUARK_HAL3_SUBMITTED_STILL) &&
                                 newest_mapped_session_v210 &&
                                 static_cast<int32_t>(sensor_frame - newest_mapped_sensor_v206) >= 0 &&
@@ -690,8 +717,13 @@ extern "C" void _ZN7qcamera25QCamera3HardwareInterface22handleMetadataWithLockEP
                             mapped_session = newest_mapped_session_v210;
                             mapped_frame = newest_mapped_android_v210;
                             found = true;
-                            ALOGI("quark_hal3_switch_metadata first=%u sensor=%u mapped=%u",
-                                    backend_first_frame, sensor_frame, mapped_frame);
+                            if (seed_rear_fhd30) {
+                                ALOGI("quark_hal3_fhd30_cold_metadata_seed sensor=%u sof=%u frame=%u",
+                                        sensor_frame, newest_mapped_sensor_v206, mapped_frame);
+                            } else {
+                                ALOGI("quark_hal3_switch_metadata first=%u sensor=%u mapped=%u",
+                                        backend_first_frame, sensor_frame, mapped_frame);
+                            }
                         }
                         if (found && have_submitted_frame_v215 &&
                                 static_cast<int32_t>(
