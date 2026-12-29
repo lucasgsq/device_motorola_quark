@@ -23,6 +23,11 @@
     <!-- Back Camera -->
     <CamcorderProfiles cameraId="0">
 
+    <EncoderProfile quality="highspeed720p" fileFormat="mp4" duration="240">
+      <Video codec="h264" bitRate="10000000" width="1280" height="720" frameRate="120" />
+      <Audio codec="aac" bitRate="128000" sampleRate="48000" channels="2" />
+    </EncoderProfile>
+
     <EncoderProfile quality="low" fileFormat="3gp" duration="30">
       <Video codec="h264"
              bitRate="128000"

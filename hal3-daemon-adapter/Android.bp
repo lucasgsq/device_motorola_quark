@@ -7,3 +7,16 @@ cc_library_shared {
     shared_libs: ["libdl", "liblog"],
     ldflags: ["-Wl,-z,global"],
 }
+
+cc_prebuilt_library_shared {
+    name: "libquark_camera_hal3_daemon_adapter",
+    vendor: true,
+    prefer: true,
+    compile_multilib: "32",
+    srcs: ["libquark_camera_hal3_daemon_adapter.so"],
+    shared_libs: ["libdl", "liblog"],
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}

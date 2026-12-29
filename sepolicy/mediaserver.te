@@ -43,3 +43,7 @@ allow mediaserver quark_hal3_request_map:file lock;
 
 type quark_fhd60_ae_file, file_type, data_file_type, core_data_file_type;
 allow mediaserver quark_fhd60_ae_file:file { getattr open read write lock };
+
+# Read-only acquisition of the rear 720p60 sensor timing lease.
+type quark_camera_hd60_device, dev_type;
+allow mediaserver quark_camera_hd60_device:chr_file { getattr open read };

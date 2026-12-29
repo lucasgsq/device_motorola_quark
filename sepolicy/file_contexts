@@ -126,3 +126,4 @@
 /data/cam/quark-hal3-front-video\.lock u:object_r:quark_hal3_request_map:s0
 
 /data/cam/quark-hal3-fhd60\.ae u:object_r:quark_fhd60_ae_file:s0
+/dev/quark_imx220_hd60                   u:object_r:quark_camera_hd60_device:s0

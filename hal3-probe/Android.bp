@@ -6,3 +6,15 @@ cc_library_shared {
     compile_multilib: "32",
     shared_libs: ["libdl", "libcutils", "libcamera_client", "libcamera_metadata", "liblog"],
 }
+
+cc_prebuilt_library_shared {
+    name: "libquark_camera_hal3_probe_override",
+    prefer: true,
+    compile_multilib: "32",
+    srcs: ["libquark_camera_hal3_probe_override.so"],
+    shared_libs: ["libdl", "libcutils", "libcamera_client", "libcamera_metadata", "liblog"],
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}

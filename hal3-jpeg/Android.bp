@@ -17,3 +17,16 @@ cc_prebuilt_library_shared {
         none: true,
     },
 }
+
+cc_prebuilt_library_shared {
+    name: "libquark_hal3_jpeg_recycle",
+    vendor: true,
+    prefer: true,
+    compile_multilib: "32",
+    srcs: ["libquark_hal3_jpeg_recycle.so"],
+    shared_libs: ["libdl"],
+    check_elf_files: false,
+    strip: {
+        none: true,
+    },
+}

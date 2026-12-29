@@ -112,6 +112,7 @@ struct Context {
     std::vector<std::pair<Pool*,Job>> deferred_close;
     unsigned close_request_errors=0,close_result_errors=0,close_deferred=0;
     unsigned processing=0,reopens=0;
+    unsigned hd120_slot_waiters = 0;
     std::chrono::steady_clock::time_point last_submission{};
     int (*reopen_backend)(camera3_device_t**)=nullptr;
     camera_metadata_t* last_settings=nullptr;
@@ -356,10 +357,12 @@ inline void deliver(Context* c,Pool* pool,const Job& job,bool copy,
     buffer.acquire_fence=-1;buffer.release_fence=-1;
     camera3_capture_result_t result{};
     result.frame_number=job.frame->number;result.num_output_buffers=1;result.output_buffers=&buffer;
+    bool wake_slot_waiters = false;
     {
         std::lock_guard<std::mutex> guard(c->lock);
         const bool busy_before_v202=pool->busy[output.slot];
         if(!job.return_client_only && !job.source_released)pool->busy[output.slot]=!fence_ready;
+        wake_slot_waiters = c->hd120_slot_waiters && busy_before_v202 && !pool->busy[output.slot];
         if(output.video_source)c->uhd_jpeg_in_flight=false;
         output.completed=true;
         if(job.frame->number <= 64)
@@ -373,6 +376,7 @@ inline void deliver(Context* c,Pool* pool,const Job& job,bool copy,
         if(good) ++c->copied;else ++c->failed;
         if(--job.frame->remaining==0) c->frames.erase(job.frame->number);
     }
+    if (wake_slot_waiters) c->wake.notify_all();
     // Keep the Frame alive until the client returns; its handle pointer is stable.
     const double delivery_age_ms=std::chrono::duration<double,std::milli>(
             std::chrono::steady_clock::now()-job.frame->submitted).count();
@@ -403,6 +407,10 @@ inline void deliver(Context* c,Pool* pool,const Job& job,bool copy,
 // retains the internal allocation.
 constexpr auto idle_tail_delay=std::chrono::milliseconds(750);
 inline bool take_idle_tail(Context* c,Pool* p,Job& job) {
+    // HD120 can pause submission during a native wait. Return those buffers
+    // on the vendor callback or at native teardown, with ownership intact.
+    if (c->high_rate_operation_mode == quark_hd60::kLabOperationMode120)
+        return false;
     if(!c->facade || !c->drain_flush_enabled || c->closing || c->flushing ||
             c->processing || p->format==HAL_PIXEL_FORMAT_BLOB ||
             std::chrono::steady_clock::now()-c->last_submission<idle_tail_delay)
@@ -741,7 +749,7 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
     std::lock_guard<std::mutex> lifecycle(c->backend_lifecycle);
     {std::unique_lock<std::mutex> guard(c->lock);
         if(c->flushing && c->flush_owner!=std::this_thread::get_id())return -EBUSY;
-        if(!c->frames.empty() || c->processing)return -EBUSY;
+        if(!c->frames.empty() || c->processing || c->hd120_slot_waiters)return -EBUSY;
         if(c->drain_flush_enabled && !c->metadata_pending.empty())return -EBUSY;
         if(c->callbacks && c->drain_flush_enabled) {
             if(!c->configure_handoff)return -EBUSY;
@@ -775,7 +783,8 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
     }
     if(c->three_streams_v65 && (processed_streams>2 || stall_streams>1))return -EINVAL;
     const bool fullhd60_requested = configuration->operation_mode == quark_fhd60::kMode;
-    const bool hd60_requested = fullhd60_requested ||
+    const bool hd120_lab = configuration->operation_mode == quark_hd60::kLabOperationMode120;
+    const bool hd60_requested = fullhd60_requested || hd120_lab ||
             configuration->operation_mode == quark_hd60::kOperationMode;
     if (hd60_requested) {
         const unsigned width = fullhd60_requested ? 1920 : 1280;
@@ -824,6 +833,7 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
         // The public device stays stable. Fully close the legacy device rather
         // than rely on its broken same-instance stream re-registration path.
         const int closed=c->backend?c->backend->common.close(&c->backend->common):0;
+        c->hd60_scope.releaseSensorTiming();
         c->backend=nullptr;c->native=nullptr;
         if(closed!=0)return closed;
         {
@@ -1087,11 +1097,19 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
     c->fhd60_sensor.reset();
     quark_fhd60::ExposureSession sensor;
     if (fullhd60_requested && !sensor.start()) return -ENODEV;
+    // The 120 fps lab session uses the existing five-request vendor queue.
     quark_hd60::Scope new_hd60(hd60_requested, c->native->configure_streams,
-            fullhd60_requested ? 2u : 1u);
+            (fullhd60_requested || hd120_lab) ? 2u : 1u, hd120_lab);
     if (hd60_requested && !new_hd60.active()) {
         ALOGE("quark_hd60_scope_v2 init_failed");
         return -ENODEV;
+    }
+    // The high-speed shape was validated above: rear 1280x720 preview + encoder.
+    if (configuration->operation_mode == quark_hd60::kOperationMode) {
+        if (new_hd60.acquireSensorTiming())
+            ALOGI("quark_hd60_sensor_lease active");
+        else
+            ALOGW("quark_hd60_sensor_lease unavailable errno=%d", errno);
     }
     int rc=c->native->configure_streams(c->backend,&native_configuration);
     if (hd60_requested) ALOGI("quark_hd60_scope_v2 configure_result=%d", rc);
@@ -1126,7 +1144,7 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
         if(c->consumer_usage_bridge && !blob)s->usage|=GRALLOC_USAGE_SW_WRITE_OFTEN;
         if(blob && !c->jpeg_capacity) return -EINVAL;
         const bool encoder = (s->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER) != 0;
-        const unsigned count = blob ? 1 : (fullhd60_requested ? 9 : 7);
+        const unsigned count = blob ? 1 : (hd120_lab ? 14 : (fullhd60_requested ? 9 : 7));
         bool retained=false;
         {
             std::lock_guard<std::mutex> guard(c->lock);
@@ -1242,6 +1260,8 @@ inline int configure(const camera3_device_t* d,camera3_stream_configuration_t* c
     c->high_rate_operation_mode = c->hd60_scope.active() ? configuration->operation_mode : 0;
     if (fullhd60_requested && c->hd60_scope.active())
         ALOGI("quark_hal3_fullhd60_preview_session active");
+    if (hd120_lab && c->hd60_scope.active())
+        ALOGI("quark_hal3_hd120_lab active idle_tail=0");
     if (c->hd60_scope.active()) ALOGI("quark_hal3_hd60_rom active");
     {
         std::lock_guard<std::mutex> guard(c->lock);
@@ -1347,12 +1367,14 @@ inline Hd60PreviewPair hd60_preview_pair(const camera3_capture_request_t& reques
     Hd60PreviewPair pair;
     if (!operation_mode || !rear_facade || request.num_output_buffers != 2 || !metadata)
         return pair;
+    const bool hd120_lab = operation_mode == quark_hd60::kLabOperationMode120;
+    const int32_t expected_fps = hd120_lab ? 120 : 60;
     camera_metadata_ro_entry_t fps{};
     if (find_camera_metadata_ro_entry(metadata, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &fps) ||
-            fps.type != TYPE_INT32 || fps.count != 2 || fps.data.i32[0] != 60 ||
-            fps.data.i32[1] != 60)
+            fps.type != TYPE_INT32 || fps.count != 2 || fps.data.i32[0] != expected_fps ||
+            fps.data.i32[1] != expected_fps)
         return pair;
-    const bool fullhd = operation_mode != quark_hd60::kOperationMode;
+    const bool fullhd = operation_mode == quark_fhd60::kMode;
     const unsigned width = fullhd ? 1920 : 1280;
     const unsigned height = fullhd ? 1080 : 720;
     for (unsigned i = 0; i < request.num_output_buffers; ++i) {
@@ -1410,6 +1432,31 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
     if(!c->configured || c->closing || c->flushed || c->frames.count(r->frame_number)) return -EINVAL;
     if(c->facade && c->needs_settings && !r->settings && !c->last_settings)return -EINVAL;
     const unsigned high_rate_mode = c->hd60_scope.active() ? c->high_rate_operation_mode : 0;
+    if (high_rate_mode == quark_hd60::kLabOperationMode120) {
+        const auto can_submit = [&] {
+            if (c->closing || c->flushing || c->flushed || !c->configured) return true;
+            for (unsigned i = 0; i < r->num_output_buffers; ++i) {
+                const auto* pool = c->pool(r->output_buffers[i].stream);
+                if (pool && std::find(pool->busy.begin(), pool->busy.end(), false) == pool->busy.end())
+                    return false;
+            }
+            return true;
+        };
+        if (!can_submit()) {
+            // Release the mutex before waiting. The vendor and copy callbacks
+            // keep ownership of their buffers until the ordinary release path.
+            ++c->hd120_slot_waiters;
+            const bool ready = c->wake.wait_for(guard, std::chrono::milliseconds(25), can_submit);
+            --c->hd120_slot_waiters;
+            c->wake.notify_all();
+            if (c->closing || c->flushed || !c->configured) return -EINVAL;
+            if (c->flushing) return cancel_request(c, r, guard);
+            if (!ready)
+                ALOGI("quark_hd120_slot_wait_timeout frame=%u", r->frame_number);
+            else
+                frame->submitted = std::chrono::steady_clock::now();
+        }
+    }
     frame->hd60 = hd60_preview_pair(*r, r->settings ? r->settings : c->last_settings,
             c->facade && !c->front_facing, high_rate_mode);
     const bool uhd_snapshot = c->uhd_snapshot_encoder &&
@@ -1448,6 +1495,20 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
             if(r->frame_number <= 64)
                 ALOGI("pool_bridge_v203 request_reject frame=%u output=%u reason=no-free-slot busy_mask=%#x",
                     r->frame_number,i,busy_mask_v202);
+            if (high_rate_mode == quark_hd60::kLabOperationMode120) {
+                unsigned native_pending = 0;
+                for (const auto& entry : c->frames) {
+                    const auto& pending = *entry.second;
+                    for (unsigned output = 0; output < pending.outputs.size(); ++output) {
+                        const auto& item = pending.outputs[output];
+                        if (item.pool_stream() == p->stream && !item.queued && !item.completed &&
+                                static_cast<int>(output) != pending.hd60.preview)
+                            ++native_pending;
+                    }
+                }
+                ALOGI("quark_hd120_pool_full frame=%u output=%u native_pending=%u jobs=%zu quarantined=%zu",
+                        r->frame_number, i, native_pending, p->jobs.size(), p->quarantined.size());
+            }
             rollback();return -EAGAIN;
         }
         if(!ready(b.acquire_fence)) {rollback();return -ETIMEDOUT;}
@@ -1568,6 +1629,8 @@ inline int request(const camera3_device_t* d,camera3_capture_request_t* r) {
                     submission.flags |= QUARK_HAL3_SUBMITTED_REAR_HD_VIDEO;
                     if (c->hd60_scope.active())
                         submission.flags |= QUARK_HAL3_SUBMITTED_REAR_HD60;
+                    if (high_rate_mode == quark_hd60::kLabOperationMode120)
+                        submission.flags |= QUARK_HAL3_SUBMITTED_REAR_HD120;
                 }
             }
         }
@@ -1919,10 +1982,11 @@ inline int drain_flush_v52(const camera3_device_t* d,Context* c) {
     std::unique_lock<std::mutex> guard(c->lock);
     if(c->flushing || c->closing || c->configuration_failed)return -EBUSY;
     c->flushing=true;c->flush_owner=std::this_thread::get_id();c->flush_streams.clear();
+    if (c->hd120_slot_waiters) c->wake.notify_all();
     for(auto& pool:c->pools)c->flush_streams.push_back(pool->stream);
     const unsigned outstanding=c->frames.size(),late_before=c->late_cancelled;
     auto drained=[&]{return c->frames.empty() && c->metadata_pending.empty() &&
-        c->processing==0 && c->callbacks==0 && c->cancel_callbacks==0;};
+        c->processing==0 && c->callbacks==0 && c->cancel_callbacks==0 && !c->hd120_slot_waiters;};
     int result=0;
     if(!c->wake.wait_until(guard,drain_deadline,drained))result=-ETIMEDOUT;
     std::vector<camera3_stream_t*> streams=c->flush_streams;
@@ -2115,8 +2179,14 @@ inline int close_backend(camera3_device_t* d) {
 }
 inline void before_close(camera3_device_t* d) {
     auto* c=context(d);if(!c)return;
-    {std::lock_guard<std::mutex> guard(c->lock);
-        c->closing=true;c->stopping=true;c->cpp_fhd_recording.reset();}
+    {
+        std::unique_lock<std::mutex> guard(c->lock);
+        c->closing=true;c->stopping=true;c->cpp_fhd_recording.reset();
+        if (c->hd120_slot_waiters) {
+            c->wake.notify_all();
+            c->wake.wait(guard, [&] { return c->hd120_slot_waiters == 0; });
+        }
+    }
     c->wake.notify_all();for(auto& p:c->pools)if(p->worker.joinable())p->worker.join();
     if(c->uhd_jpeg_worker.joinable())c->uhd_jpeg_worker.join();
     if(!c->facade)d->ops=c->native;
